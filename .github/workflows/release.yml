@@ -1,0 +1,132 @@
+name: Linux release
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            portaudio19-dev patchelf unzip
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Test
+        run: |
+          go test -race ./...
+          go vet ./...
+      - name: Build portable bundle
+        run: bash scripts/package-linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-wake-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  smoke-test:
+    name: Test clean linux-${{ matrix.arch }}
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:bookworm-slim
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install HTTP test client (no audio libraries)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl
+      - uses: actions/download-artifact@v4
+        with:
+          name: audio-wake-linux-${{ matrix.arch }}
+          path: artifact
+      - name: Verify runtime library loading and UI
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir unpacked
+          tar xzf "artifact/audio-wake-linux-${ARCH}.tar.gz" -C unpacked
+          cd "unpacked/audio-wake-linux-${ARCH}"
+          ./audio-wake -h
+          ldd ./audio-wake | tee dependencies.txt
+          if grep -q 'not found' dependencies.txt; then
+            exit 1
+          fi
+          ./audio-wake -no-open -addr 127.0.0.1:8765 >server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+          for attempt in {1..30}; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              cat server.log
+              exit 1
+            fi
+            if curl -fsS http://127.0.0.1:8765/api/state -o state.json; then
+              grep -q '"running":false' state.json
+              curl -fsS http://127.0.0.1:8765/ -o index.html
+              grep -q 'app.js' index.html
+              exit 0
+            fi
+            sleep 1
+          done
+          cat server.log
+          exit 1
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, smoke-test]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: audio-wake-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Publish bundles and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum ./*.tar.gz > SHA256SUMS
+          gh release create "$TAG" ./*.tar.gz SHA256SUMS \
+            --verify-tag --generate-notes --title "$TAG"

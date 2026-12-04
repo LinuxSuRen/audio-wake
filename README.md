@@ -16,7 +16,32 @@
 音频采集/播放使用 PortAudio。模型的许可信息请参阅各自目录中的许可文件。语义理解可以只用关键词规则，
 也可以接任意 OpenAI 兼容的本地或在线服务（llama.cpp、Ollama、OpenAI、DeepSeek 等）。
 
-## 运行
+## 下载运行（Linux）
+
+在 [GitHub Releases](https://github.com/LinuxSuRen/audio-wake/releases) 下载适合设备的发布包：
+
+- `audio-wake-linux-arm64.tar.gz`：64 位树莓派 OS / Debian。
+- `audio-wake-linux-amd64.tar.gz`：x86-64 Linux。
+
+解压后进入目录，下载语音模型，再运行程序：
+
+```bash
+tar xzf audio-wake-linux-arm64.tar.gz
+cd audio-wake-linux-arm64
+./scripts/download-models.sh
+./audio-wake
+```
+
+如同时下载了 `SHA256SUMS`，解压前可用 `sha256sum --ignore-missing -c SHA256SUMS` 校验压缩包。
+
+发布包包含 PortAudio、Sherpa-ONNX、ONNX Runtime 及链接到的非 glibc 运行库，
+不需要安装 Go、C 编译器或 `portaudio19-dev`。请保持程序旁的 `lib/` 目录完整。
+构建环境为 Debian 12（glibc 2.36）；目标系统需要兼容的 glibc 2.36 或更新版本，
+不支持 Alpine/musl 或 32 位树莓派 OS。音频驱动、设备访问权限及可选的音频系统插件仍由系统提供。
+模型不包含在压缩包内；下载模型需要 Bash、curl 和支持 bzip2 的 tar。
+无桌面环境时使用 `./audio-wake -no-open` 并手动访问终端打印的 UI 地址。
+
+## 从源码运行
 
 ```bash
 git clone https://github.com/LinuxSuRen/audio-wake.git
@@ -39,6 +64,25 @@ go build -o audio-wake .
 ```
 
 如果 8765 端口被占用，会自动换一个空闲端口，终端里会打印实际地址。
+
+### 自动构建与发布
+
+GitHub Actions 会在 `master` 的推送、PR 和手动触发时分别构建 Linux amd64 / arm64 包，
+运行测试，并在未安装音频运行库的 Debian 容器内验证程序启动和 UI 接口。
+构建包可在对应 Actions 运行的 Artifacts 下载。
+
+维护者推送版本标签（例如 `v0.1.0`）后，检查通过才会创建 GitHub Release，
+上传两个压缩包和 `SHA256SUMS`。这不会自动为普通分支推送创建版本。
+发布包的 `licenses/` 目录包含依赖许可、Debian 包版本和 Go 构建信息。
+
+本地复现打包需要原生 Debian 12 amd64 / arm64 环境、Go 和以下工具：
+
+```bash
+sudo apt install -y build-essential pkg-config portaudio19-dev patchelf curl ca-certificates unzip
+bash scripts/package-linux.sh
+```
+
+产物位于 `dist/`；打包脚本不会覆盖已有的同架构构建目录。
 
 ### 命令行参数
 
