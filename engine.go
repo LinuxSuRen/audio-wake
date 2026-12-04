@@ -1,0 +1,353 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gordonklaus/portaudio"
+	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
+)
+
+const (
+	sampleRate = 16000
+	frameSize  = 512
+)
+
+func kwsTokensPath(kwsDir string) string {
+	return filepath.Join(kwsDir, "tokens.txt")
+}
+
+func loadPrompt(path string) ([]int16, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw)%2 != 0 {
+		return nil, fmt.Errorf("提示音不是 16-bit 采样: %s", path)
+	}
+	pcm := make([]int16, len(raw)/2)
+	for i := range pcm {
+		pcm[i] = int16(binary.LittleEndian.Uint16(raw[i*2:]))
+	}
+	return pcm, nil
+}
+
+// playPCM 用 PortAudio 输出播放提示音（不依赖外部播放器）。
+func playPCM(pcm []int16) error {
+	out := make([]int16, frameSize)
+	stream, err := portaudio.OpenDefaultStream(0, 1, sampleRate, len(out), &out)
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	if err := stream.Start(); err != nil {
+		return err
+	}
+	defer stream.Stop()
+
+	for i := 0; i < len(pcm); {
+		n := len(out)
+		if remaining := len(pcm) - i; remaining < n {
+			n = remaining
+		}
+		clear(out)
+		copy(out, pcm[i:i+n])
+		if err := stream.Write(); err != nil {
+			return err
+		}
+		i += n
+	}
+	return nil
+}
+
+func requireFile(path, desc string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("%s不存在: %s", desc, path)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%s是目录，不是文件: %s", desc, path)
+	}
+	return nil
+}
+
+func newSpotter(c Config) (*sherpa.KeywordSpotter, *sherpa.OnlineStream, error) {
+	encoder := filepath.Join(c.KwsDir, "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
+	decoder := filepath.Join(c.KwsDir, "decoder-epoch-13-avg-2-chunk-16-left-64.onnx")
+	joiner := filepath.Join(c.KwsDir, "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
+	tokens := kwsTokensPath(c.KwsDir)
+	for _, f := range []struct{ path, desc string }{
+		{encoder, "唤醒模型 encoder"},
+		{decoder, "唤醒模型 decoder"},
+		{joiner, "唤醒模型 joiner"},
+		{tokens, "唤醒模型 tokens.txt"},
+		{c.KeywordsFile, "关键词文件"},
+	} {
+		if err := requireFile(f.path, f.desc); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	cfg := sherpa.KeywordSpotterConfig{
+		FeatConfig: sherpa.FeatureConfig{SampleRate: sampleRate, FeatureDim: 80},
+		ModelConfig: sherpa.OnlineModelConfig{
+			Transducer: sherpa.OnlineTransducerModelConfig{
+				Encoder: encoder,
+				Decoder: decoder,
+				Joiner:  joiner,
+			},
+			Tokens:     tokens,
+			NumThreads: 2,
+			Provider:   "cpu",
+		},
+		KeywordsFile:      c.KeywordsFile,
+		KeywordsThreshold: float32(c.KeywordsThreshold),
+	}
+	spotter := sherpa.NewKeywordSpotter(&cfg)
+	if spotter == nil {
+		return nil, nil, fmt.Errorf("创建唤醒词检测器失败，请检查模型和关键词文件")
+	}
+	stream := sherpa.NewKeywordStream(spotter)
+	if stream == nil {
+		sherpa.DeleteKeywordSpotter(spotter)
+		return nil, nil, fmt.Errorf("创建唤醒词音频流失败")
+	}
+	return spotter, stream, nil
+}
+
+func newRecognizer(c Config) (*sherpa.OfflineRecognizer, error) {
+	model := filepath.Join(c.AsrDir, "model.int8.onnx")
+	tokens := filepath.Join(c.AsrDir, "tokens.txt")
+	for _, f := range []struct{ path, desc string }{
+		{model, "ASR 模型"},
+		{tokens, "ASR tokens.txt"},
+	} {
+		if err := requireFile(f.path, f.desc); err != nil {
+			return nil, err
+		}
+	}
+
+	cfg := sherpa.OfflineRecognizerConfig{
+		FeatConfig: sherpa.FeatureConfig{SampleRate: sampleRate, FeatureDim: 80},
+		ModelConfig: sherpa.OfflineModelConfig{
+			Paraformer: sherpa.OfflineParaformerModelConfig{Model: model},
+			Tokens:     tokens,
+			NumThreads: 2,
+			Provider:   "cpu",
+		},
+		DecodingMethod: "greedy_search",
+	}
+	rec := sherpa.NewOfflineRecognizer(&cfg)
+	if rec == nil {
+		return nil, fmt.Errorf("创建语音识别器失败，请检查 ASR 模型")
+	}
+	return rec, nil
+}
+
+func rms(samples []int16) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	var sum float64
+	for _, s := range samples {
+		v := float64(s) / 32768.0
+		sum += v * v
+	}
+	return math.Sqrt(sum / float64(len(samples)))
+}
+
+func toFloat32(in []int16) []float32 {
+	out := make([]float32, len(in))
+	for i, s := range in {
+		out[i] = float32(s) / 32768.0
+	}
+	return out
+}
+
+func transcribe(rec *sherpa.OfflineRecognizer, samples []float32) string {
+	if len(samples) == 0 {
+		return ""
+	}
+	stream := sherpa.NewOfflineStream(rec)
+	defer sherpa.DeleteOfflineStream(stream)
+	stream.AcceptWaveform(sampleRate, samples)
+	rec.Decode(stream)
+	result := stream.GetResult()
+	if result == nil {
+		return ""
+	}
+	return result.Text
+}
+
+func drainFrames(frames <-chan []int16) {
+	for {
+		select {
+		case <-frames:
+		default:
+			return
+		}
+	}
+}
+
+func runEngine(ctx context.Context, c Config, a *App) error {
+	a.setStatus("loading")
+	a.log("info", "正在加载唤醒模型和识别模型…")
+
+	prompt, err := loadPrompt(c.PromptFile)
+	if err != nil {
+		return fmt.Errorf("读取提示音失败: %w", err)
+	}
+
+	spotter, kwStream, err := newSpotter(c)
+	if err != nil {
+		return err
+	}
+	defer sherpa.DeleteKeywordSpotter(spotter)
+	defer sherpa.DeleteOnlineStream(kwStream)
+
+	rec, err := newRecognizer(c)
+	if err != nil {
+		return err
+	}
+	defer sherpa.DeleteOfflineRecognizer(rec)
+
+	if err := portaudio.Initialize(); err != nil {
+		return fmt.Errorf("初始化 PortAudio 失败: %w", err)
+	}
+	defer portaudio.Terminate()
+
+	frames := make(chan []int16, 256)
+	// 用回调模式采集：主循环播放提示音或识别时也不会漏读，
+	// 回调里只做拷贝和非阻塞入队，避免阻塞音频线程。
+	mic, err := portaudio.OpenDefaultStream(1, 0, sampleRate, frameSize, func(buf []int16) {
+		frame := make([]int16, len(buf))
+		copy(frame, buf)
+		select {
+		case frames <- frame:
+		default:
+			// 队列满时丢弃最旧的压力交给主循环 drain，不阻塞音频线程。
+		}
+	})
+	if err != nil {
+		return fmt.Errorf("打开麦克风失败: %w", err)
+	}
+	if err := mic.Start(); err != nil {
+		mic.Close()
+		return fmt.Errorf("启动麦克风失败: %w", err)
+	}
+	defer func() {
+		mic.Abort()
+		mic.Close()
+	}()
+
+	a.setStatus("listening")
+	a.log("info", fmt.Sprintf("正在监听「%s」", c.WakeWord))
+
+	const (
+		stateWake = iota
+		statePrompt
+		stateListen
+	)
+	state := stateWake
+	var speech []float32
+	var lastVoice, listenStart, voiceStart time.Time
+	heard := false
+
+	wait := time.Duration(c.WaitMS) * time.Millisecond
+	silence := time.Duration(c.SilenceMS) * time.Millisecond
+	maxSpeech := time.Duration(c.MaxSpeechMS) * time.Millisecond
+
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			break
+		case frame := <-frames:
+			switch state {
+			case stateWake:
+				kwStream.AcceptWaveform(sampleRate, toFloat32(frame))
+				for spotter.IsReady(kwStream) {
+					spotter.Decode(kwStream)
+					result := spotter.GetResult(kwStream)
+					if result == nil || result.Keyword == "" {
+						continue
+					}
+					a.log("wake", fmt.Sprintf("检测到唤醒词：%s", result.Keyword))
+					spotter.Reset(kwStream)
+					state = statePrompt
+					break
+				}
+
+			case statePrompt:
+				a.setStatus("prompt")
+				if err := playPCM(prompt); err != nil {
+					return fmt.Errorf("播放提示音失败: %w", err)
+				}
+				// 等输出缓冲里的尾音播完，再丢弃播放期间采集到的声音，
+				// 避免把自己的提示音当成用户说话。
+				time.Sleep(150 * time.Millisecond)
+				drainFrames(frames)
+				a.setStatus("waiting")
+				a.log("info", "请说…")
+				speech = nil
+				heard = false
+				listenStart = time.Now()
+				lastVoice = listenStart
+				state = stateListen
+
+			case stateListen:
+				if rms(frame) > c.VoiceThreshold {
+					if !heard {
+						voiceStart = time.Now()
+						a.setStatus("hearing")
+					}
+					heard = true
+					lastVoice = time.Now()
+				}
+				speech = append(speech, toFloat32(frame)...)
+
+				if !heard {
+					// 还等用户开口：只保留最近 300ms 作为前置缓冲，
+					// 避免把整段等待静音送进 ASR。
+					if keep := sampleRate * 3 / 10; len(speech) > keep {
+						speech = speech[len(speech)-keep:]
+					}
+					if time.Since(listenStart) > wait {
+						a.log("info", "没听到说话，继续监听")
+						a.setStatus("listening")
+						speech = nil
+						drainFrames(frames)
+						state = stateWake
+					}
+					break
+				}
+
+				elapsed := time.Since(lastVoice)
+				tooLong := time.Since(voiceStart) > maxSpeech
+				if elapsed > silence || tooLong {
+					a.setStatus("recognizing")
+					text := transcribe(rec, speech)
+					if text != "" {
+						a.log("speech", text)
+						a.dispatchIntent(text)
+					} else {
+						a.log("info", "没有识别到内容")
+					}
+					speech = nil
+					heard = false
+					// 识别期间积压的音频也丢掉，避免回到监听后立刻误触发。
+					drainFrames(frames)
+					state = stateWake
+					a.log("info", "继续监听")
+					a.setStatus("listening")
+				}
+			}
+		}
+	}
+
+	return nil
+}

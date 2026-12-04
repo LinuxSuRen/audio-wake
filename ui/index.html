@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小派 · 离线语音助手</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">派</div>
+        <div>
+          <h1>小派</h1>
+          <p>离线语音助手</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <div id="status" class="status idle">
+          <span class="dot"></span>
+          <span id="statusText">未启动</span>
+        </div>
+        <button id="toggleBtn" class="primary">开始监听</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero card">
+        <div id="pulse" class="pulse">
+          <span class="wave w1"></span>
+          <span class="wave w2"></span>
+          <span class="wave w3"></span>
+          <div class="mic">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3"></rect>
+              <path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"></path>
+            </svg>
+          </div>
+        </div>
+        <div class="hero-copy">
+          <div class="eyebrow">唤醒词</div>
+          <h2 id="heroTitle">准备就绪</h2>
+          <p id="heroText">点击「开始监听」，说「小派」唤醒。</p>
+        </div>
+        <div class="hero-actions">
+          <button id="promptBtn" class="ghost">试听提示音</button>
+          <button id="clearBtn" class="ghost">清空记录</button>
+        </div>
+      </section>
+
+      <div class="layout">
+        <section class="card logs-card">
+          <div class="card-head">
+            <div>
+              <h2>对话记录</h2>
+              <p class="sub">唤醒、识别结果和运行状态</p>
+            </div>
+            <span id="logCount" class="badge">0</span>
+          </div>
+          <div id="logs" class="logs">
+            <div class="empty">
+              <div class="empty-icon">···</div>
+              <p>还没有记录</p>
+              <span>开始监听并说「小派」试试</span>
+            </div>
+          </div>
+        </section>
+
+        <aside class="side">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>唤醒词</h2>
+                <p class="sub">中文，2～4 个字效果最好</p>
+              </div>
+            </div>
+            <div class="inline-field">
+              <input id="wakeWord" type="text" maxlength="12" placeholder="小派" autocomplete="off">
+              <button id="keywordBtn" class="secondary">生成并保存</button>
+            </div>
+            <div class="keyword-line">
+              <span>关键词</span>
+              <code id="keywordLine">—</code>
+            </div>
+            <p class="hint">修改后需要重新开始监听才会生效。</p>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>识别设置</h2>
+                <p class="sub">调整等待、录音和灵敏度</p>
+              </div>
+              <button id="saveBtn" class="secondary small">保存</button>
+            </div>
+            <fieldset id="settingsFieldset" class="settings-grid">
+              <label>
+                等待开口
+                <span class="input-unit"><input id="waitSec" type="number" step="0.5" min="1" max="60"><em>秒</em></span>
+              </label>
+              <label>
+                静音结束
+                <span class="input-unit"><input id="silenceSec" type="number" step="0.1" min="0.2" max="10"><em>秒</em></span>
+              </label>
+              <label>
+                最长说话
+                <span class="input-unit"><input id="maxSpeechSec" type="number" step="1" min="1" max="120"><em>秒</em></span>
+              </label>
+              <label>
+                人声阈值
+                <input id="voiceThreshold" type="number" step="0.001" min="0.001" max="1">
+              </label>
+              <label>
+                唤醒阈值
+                <input id="keywordsThreshold" type="number" step="0.01" min="0.01" max="1">
+              </label>
+            </fieldset>
+            <p class="hint">数值越大越不容易被环境声触发。</p>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>语义理解 & MCP</h2>
+                <p class="sub">听懂之后调用工具，适合小模型</p>
+              </div>
+              <div class="head-actions">
+                <span id="toolCount" class="badge">0 工具</span>
+                <button id="semanticSaveBtn" class="secondary small">保存</button>
+              </div>
+            </div>
+
+            <div class="semantic-grid">
+              <label class="wide">
+                意图解析方式
+                <select id="intentMode">
+                  <option value="hybrid">规则优先，大模型兜底</option>
+                  <option value="rules">仅规则（快速、离线）</option>
+                  <option value="llm">仅大模型</option>
+                  <option value="off">关闭</option>
+                </select>
+              </label>
+              <label>
+                模型地址
+                <input id="llmUrl" type="text" spellcheck="false" placeholder="http://127.0.0.1:8080">
+              </label>
+              <label>
+                模型名称
+                <input id="llmModel" type="text" spellcheck="false" placeholder="qwen2.5-0.5b">
+              </label>
+              <label>
+                API Key（在线服务）
+                <input id="llmApiKey" type="password" spellcheck="false" placeholder="本地服务留空">
+              </label>
+              <label>
+                超时
+                <span class="input-unit"><input id="llmTimeoutSec" type="number" step="1" min="1" max="120"><em>秒</em></span>
+              </label>
+              <label>
+                最多工具
+                <input id="llmMaxTools" type="number" step="1" min="1" max="64">
+              </label>
+            </div>
+
+            <div class="raw-keywords">
+              <div class="raw-head">
+                <span>意图规则（JSON）</span>
+              </div>
+              <textarea id="intentRules" rows="8" spellcheck="false" placeholder='[
+  {"name":"开客厅灯","keywords":["打开客厅灯"],"tool":"home__turn_on","args":{"entity_id":"light.living_room"}},
+  {"name":"查磁盘","keywords":["查磁盘","磁盘空间"],"command":"df","commandArgs":["-h"]}
+]'></textarea>
+              <p class="hint">规则按顺序匹配关键词；args 支持 {text}、{rest}、{keyword} 占位符。tool 填 MCP 工具名（server__tool 或 server.tool）。command 直接执行本地程序，不经过 shell，只能由规则触发，大模型不能调用；可用 commandArgs、dir、timeoutMs。修改后点「保存」生效。</p>
+            </div>
+
+            <label class="switch-row">
+              <input id="mcpAutoRun" type="checkbox">
+              <span>识别后自动执行工具/命令</span>
+            </label>
+
+            <div class="raw-keywords">
+              <div class="raw-head">
+                <span>MCP 服务器（JSON）</span>
+                <button id="mcpRefreshBtn" class="secondary small">刷新工具</button>
+              </div>
+              <textarea id="mcpServers" rows="6" spellcheck="false" placeholder='[{"name":"files","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/tmp"]}]'></textarea>
+              <p class="hint">stdio 填 command/args，HTTP 填 url；默认启用，加 "disabled": true 可停用。</p>
+            </div>
+
+            <div id="intentStatus" class="intent-status">
+              <div class="intent-head">
+                <span id="intentPhase">未启用</span>
+                <span id="intentTime"></span>
+              </div>
+              <div id="intentDetail" class="intent-detail">树莓派推荐 Qwen2.5-0.5B 或 Qwen3-0.6B（GGUF Q4）。</div>
+            </div>
+            <div id="intentTools" class="intent-tools"></div>
+
+            <div class="semantic-actions">
+              <button id="llmTestBtn" class="ghost small">测试模型</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <details>
+              <summary>
+                <span>模型与文件</span>
+                <span class="chev">›</span>
+              </summary>
+              <div class="advanced-grid">
+                <label>
+                  唤醒模型目录
+                  <input id="kwsDir" type="text" spellcheck="false">
+                </label>
+                <label>
+                  识别模型目录
+                  <input id="asrDir" type="text" spellcheck="false">
+                </label>
+                <label>
+                  关键词文件
+                  <input id="keywordsFile" type="text" spellcheck="false">
+                </label>
+                <label>
+                  提示音文件
+                  <input id="promptFile" type="text" spellcheck="false">
+                </label>
+              </div>
+              <div class="raw-keywords">
+                <div class="raw-head">
+                  <span>直接编辑关键词文件</span>
+                  <button id="keywordRawBtn" class="secondary small">保存关键词</button>
+                </div>
+                <textarea id="keywordRaw" rows="2" spellcheck="false" placeholder="x iǎo p ài @小派"></textarea>
+                <p class="hint">多音字不准时可以在这里手动改成正确的拼音，每行末尾保留 @唤醒词。</p>
+              </div>
+            </details>
+          </section>
+        </aside>
+      </div>
+    </main>
+
+    <footer>
+      <span>本地优先 · sherpa-onnx + PortAudio + MCP</span>
+      <button id="quitBtn" class="text-btn">退出应用</button>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

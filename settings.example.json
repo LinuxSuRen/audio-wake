@@ -1,0 +1,34 @@
+{
+  "kwsDir": "models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20",
+  "keywordsFile": "keywords.txt",
+  "asrDir": "models/paraformer-zh-small",
+  "promptFile": "assets/received.s16",
+  "wakeWord": "小派",
+  "waitMs": 8000,
+  "silenceMs": 1000,
+  "maxSpeechMs": 10000,
+  "voiceThreshold": 0.008,
+  "keywordsThreshold": 0.25,
+  "intentMode": "rules",
+  "intentRules": [
+    {
+      "name": "查磁盘",
+      "keywords": [
+        "查磁盘",
+        "磁盘空间"
+      ],
+      "command": "df",
+      "commandArgs": [
+        "-h"
+      ],
+      "timeoutMs": 5000
+    }
+  ],
+  "llmUrl": "http://127.0.0.1:8080",
+  "llmModel": "qwen2.5-0.5b",
+  "llmApiKey": "",
+  "llmTimeoutMs": 30000,
+  "llmMaxTools": 12,
+  "mcpAutoRun": true,
+  "mcpServers": []
+}

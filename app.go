@@ -1,0 +1,634 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gordonklaus/portaudio"
+)
+
+type LogEntry struct {
+	ID   int64  `json:"id"`
+	Time string `json:"time"`
+	Kind string `json:"kind"`
+	Text string `json:"text"`
+}
+
+// State 是前端通过 /api/state 和 SSE 拿到的完整界面状态。
+type State struct {
+	Running    bool         `json:"running"`
+	Testing    bool         `json:"testing"`
+	Status     string       `json:"status"`
+	Config     Config       `json:"config"`
+	Logs       []LogEntry   `json:"logs"`
+	Keywords   string       `json:"keywords"`
+	KeywordRaw string       `json:"keywordRaw"`
+	StatusTip  string       `json:"statusTip"`
+	Intent     IntentStatus `json:"intent"`
+}
+
+type App struct {
+	mu         sync.Mutex
+	cfg        Config
+	cfgPath    string
+	status     string
+	running    bool
+	testing    bool
+	cancel     context.CancelFunc
+	done       chan struct{}
+	logs       []LogEntry
+	nextLog    int64
+	subs       map[chan []byte]struct{}
+	quit       chan struct{}
+	keywords   string
+	keywordRaw string
+
+	intent       IntentStatus
+	intentCh     chan string
+	intentDone   chan struct{}
+	intentCancel context.CancelFunc
+}
+
+func newApp(cfg Config, cfgPath string) *App {
+	return &App{
+		cfg:        cfg,
+		cfgPath:    cfgPath,
+		status:     "idle",
+		subs:       make(map[chan []byte]struct{}),
+		quit:       make(chan struct{}),
+		keywords:   readKeywordLine(cfg.KeywordsFile),
+		keywordRaw: readKeywordFile(cfg.KeywordsFile),
+		intent:     IntentStatus{Tools: []ToolInfo{}},
+	}
+}
+
+func (a *App) Quit() <-chan struct{} { return a.quit }
+
+func (a *App) Start() error {
+	a.mu.Lock()
+	if a.running {
+		a.mu.Unlock()
+		return errors.New("已经在监听中")
+	}
+	if a.testing {
+		a.mu.Unlock()
+		return errors.New("正在播放提示音，请稍后再试")
+	}
+	cfg := a.cfg
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	a.running = true
+	a.status = "loading"
+	a.cancel = cancel
+	a.done = done
+	a.intent.Busy = false
+	a.intent.Phase = ""
+	a.intent.Source = ""
+	a.intent.Rule = ""
+	a.intent.LastError = ""
+	a.intent.Tools = []ToolInfo{}
+
+	var (
+		intentCtx  context.Context
+		intentJobs chan string
+		intentDone chan struct{}
+	)
+	if cfg.IntentEnabled() {
+		var intentCancel context.CancelFunc
+		intentCtx, intentCancel = context.WithCancel(context.Background())
+		intentJobs = make(chan string, 1)
+		intentDone = make(chan struct{})
+		a.intentCancel = intentCancel
+		a.intentCh = intentJobs
+		a.intentDone = intentDone
+	}
+	a.addLogLocked("info", "正在启动…")
+	a.mu.Unlock()
+	a.broadcast()
+	if cfg.IntentEnabled() {
+		go a.runIntentWorker(intentCtx, cfg, intentJobs, intentDone)
+	}
+
+	go func() {
+		err := runEngine(ctx, cfg, a)
+
+		a.mu.Lock()
+		a.running = false
+		a.cancel = nil
+		a.done = nil
+		intentCancel := a.intentCancel
+		a.intentCancel = nil
+		a.intentCh = nil
+		a.intentDone = nil
+		switch {
+		case err != nil && ctx.Err() == nil:
+			a.status = "error"
+			a.addLogLocked("error", err.Error())
+		default:
+			a.status = "idle"
+			a.addLogLocked("info", "已停止监听")
+		}
+		a.mu.Unlock()
+		if intentCancel != nil {
+			intentCancel()
+		}
+		close(done)
+		a.broadcast()
+	}()
+	return nil
+}
+
+func (a *App) Stop() {
+	a.mu.Lock()
+	if !a.running || a.cancel == nil {
+		a.mu.Unlock()
+		return
+	}
+	cancel, done := a.cancel, a.done
+	intentCancel, intentDone := a.intentCancel, a.intentDone
+	a.intentCancel = nil
+	a.intentCh = nil
+	a.intentDone = nil
+	a.status = "stopping"
+	a.mu.Unlock()
+	a.broadcast()
+
+	if intentCancel != nil {
+		intentCancel()
+	}
+	cancel()
+	<-done
+	if intentDone != nil {
+		select {
+		case <-intentDone:
+		case <-time.After(3 * time.Second):
+		}
+	}
+	a.mu.Lock()
+	a.intent.Busy = false
+	a.intent.Phase = ""
+	a.mu.Unlock()
+	a.broadcast()
+}
+
+func (a *App) UpdateConfig(c Config) error {
+	c.normalize()
+	if err := c.validate(); err != nil {
+		return err
+	}
+
+	a.mu.Lock()
+	if a.running || a.testing {
+		a.mu.Unlock()
+		return errors.New("请先停止监听后再修改设置")
+	}
+	err := saveConfig(a.cfgPath, c)
+	if err == nil {
+		a.cfg = c
+		a.keywords = readKeywordLine(c.KeywordsFile)
+		a.keywordRaw = readKeywordFile(c.KeywordsFile)
+	}
+	a.mu.Unlock()
+	if err != nil {
+		return fmt.Errorf("保存设置失败: %w", err)
+	}
+	a.broadcast()
+	return nil
+}
+
+func (a *App) GenerateKeyword(word string) (string, error) {
+	word = strings.TrimSpace(word)
+	if word == "" {
+		return "", errors.New("唤醒词不能为空")
+	}
+
+	a.mu.Lock()
+	if a.running || a.testing {
+		a.mu.Unlock()
+		return "", errors.New("请先停止监听后再修改唤醒词")
+	}
+	cfg := a.cfg
+	line, err := makeKeywordLine(word, kwsTokensPath(cfg.KwsDir))
+	if err != nil {
+		a.mu.Unlock()
+		return "", err
+	}
+	if err := writeKeywordLine(cfg.KeywordsFile, line); err != nil {
+		a.mu.Unlock()
+		return "", fmt.Errorf("写入关键词文件失败: %w", err)
+	}
+	cfg.WakeWord = word
+	if err := saveConfig(a.cfgPath, cfg); err != nil {
+		a.mu.Unlock()
+		return "", fmt.Errorf("保存设置失败: %w", err)
+	}
+	a.cfg = cfg
+	a.keywords = line
+	a.keywordRaw = readKeywordFile(cfg.KeywordsFile)
+	a.mu.Unlock()
+	a.broadcast()
+	return line, nil
+}
+
+func (a *App) SaveRawKeywords(content string) (string, error) {
+	content = strings.TrimSpace(strings.ReplaceAll(content, "\r\n", "\n"))
+	if content == "" {
+		return "", errors.New("关键词内容不能为空")
+	}
+	if !strings.Contains(content, "@") {
+		return "", errors.New("关键词每行末尾需要 @唤醒词，例如：x iǎo p ài @小派")
+	}
+
+	a.mu.Lock()
+	if a.running || a.testing {
+		a.mu.Unlock()
+		return "", errors.New("请先停止监听后再修改关键词")
+	}
+	cfg := a.cfg
+	if err := writeKeywordFile(cfg.KeywordsFile, content); err != nil {
+		a.mu.Unlock()
+		return "", fmt.Errorf("写入关键词文件失败: %w", err)
+	}
+	if wake := extractWakeWord(content); wake != "" {
+		cfg.WakeWord = wake
+		if err := saveConfig(a.cfgPath, cfg); err != nil {
+			a.mu.Unlock()
+			return "", fmt.Errorf("保存设置失败: %w", err)
+		}
+	}
+	a.cfg = cfg
+	a.keywordRaw = content
+	a.keywords = readKeywordLine(cfg.KeywordsFile)
+	a.mu.Unlock()
+	a.broadcast()
+	return a.keywords, nil
+}
+
+func (a *App) TestPrompt() error {
+	a.mu.Lock()
+	if a.running {
+		a.mu.Unlock()
+		return errors.New("监听中不能试听提示音")
+	}
+	if a.testing {
+		a.mu.Unlock()
+		return errors.New("正在播放提示音")
+	}
+	a.testing = true
+	cfg := a.cfg
+	a.mu.Unlock()
+	a.broadcast()
+
+	defer func() {
+		a.mu.Lock()
+		a.testing = false
+		a.mu.Unlock()
+		a.broadcast()
+	}()
+
+	pcm, err := loadPrompt(cfg.PromptFile)
+	if err != nil {
+		return fmt.Errorf("读取提示音失败: %w", err)
+	}
+	if err := portaudio.Initialize(); err != nil {
+		return fmt.Errorf("初始化 PortAudio 失败: %w", err)
+	}
+	defer portaudio.Terminate()
+	return playPCM(pcm)
+}
+
+func (a *App) ClearLogs() {
+	a.mu.Lock()
+	a.logs = nil
+	a.mu.Unlock()
+	a.broadcast()
+}
+
+func (a *App) setStatus(status string) {
+	a.mu.Lock()
+	if a.status == status {
+		a.mu.Unlock()
+		return
+	}
+	a.status = status
+	a.mu.Unlock()
+	a.broadcast()
+}
+
+func (a *App) log(kind, text string) {
+	a.mu.Lock()
+	a.addLogLocked(kind, text)
+	a.mu.Unlock()
+	a.broadcast()
+}
+
+func (a *App) addLogLocked(kind, text string) {
+	a.nextLog++
+	a.logs = append(a.logs, LogEntry{
+		ID:   a.nextLog,
+		Time: time.Now().Format("15:04:05"),
+		Kind: kind,
+		Text: text,
+	})
+	if len(a.logs) > 200 {
+		a.logs = append([]LogEntry(nil), a.logs[len(a.logs)-200:]...)
+	}
+}
+
+func (a *App) stateLocked() State {
+	logs := make([]LogEntry, len(a.logs))
+	copy(logs, a.logs)
+	tip := statusTips[a.status]
+	intent := a.intent
+	intent.Tools = append([]ToolInfo{}, a.intent.Tools...)
+	return State{
+		Running:    a.running,
+		Testing:    a.testing,
+		Status:     a.status,
+		Config:     a.cfg,
+		Logs:       logs,
+		Keywords:   a.keywords,
+		KeywordRaw: a.keywordRaw,
+		StatusTip:  tip,
+		Intent:     intent,
+	}
+}
+
+func (a *App) state() State {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stateLocked()
+}
+
+func (a *App) stateEventLocked() []byte {
+	raw, _ := json.Marshal(map[string]any{
+		"type":  "state",
+		"state": a.stateLocked(),
+	})
+	return raw
+}
+
+func (a *App) broadcast() {
+	a.mu.Lock()
+	data := a.stateEventLocked()
+	subs := make([]chan []byte, 0, len(a.subs))
+	for ch := range a.subs {
+		subs = append(subs, ch)
+	}
+	a.mu.Unlock()
+
+	for _, ch := range subs {
+		select {
+		case ch <- data:
+		default:
+		}
+	}
+}
+
+func (a *App) removeSub(ch chan []byte) {
+	a.mu.Lock()
+	delete(a.subs, ch)
+	a.mu.Unlock()
+}
+
+var statusTips = map[string]string{
+	"idle":        "点击「开始监听」，说「小派」唤醒。",
+	"loading":     "正在加载唤醒和识别模型…",
+	"listening":   "正在等待唤醒词。",
+	"prompt":      "已唤醒，正在播放提示音。",
+	"waiting":     "请说话，我在听。",
+	"hearing":     "正在录音，停顿后自动识别。",
+	"recognizing": "正在把刚才的话转成文字…",
+	"stopping":    "正在停止监听…",
+	"error":       "出错了，请查看记录或检查设置。",
+}
+
+func (a *App) routes(ui http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/state", a.handleState)
+	mux.HandleFunc("/api/events", a.handleEvents)
+	mux.HandleFunc("/api/start", a.handleStart)
+	mux.HandleFunc("/api/stop", a.handleStop)
+	mux.HandleFunc("/api/settings", a.handleSettings)
+	mux.HandleFunc("/api/keywords", a.handleKeywords)
+	mux.HandleFunc("/api/keywords/raw", a.handleRawKeywords)
+	mux.HandleFunc("/api/prompt", a.handlePrompt)
+	mux.HandleFunc("/api/llm/test", a.handleLLMTest)
+	mux.HandleFunc("/api/mcp/refresh", a.handleMCPRefresh)
+	mux.HandleFunc("/api/logs/clear", a.handleClearLogs)
+	mux.HandleFunc("/api/quit", a.handleQuit)
+	mux.Handle("/", ui)
+	return noCache(mux)
+}
+
+func noCache(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, a.state())
+}
+
+func (a *App) handleEvents(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ch := make(chan []byte, 64)
+	a.mu.Lock()
+	a.subs[ch] = struct{}{}
+	initial := a.stateEventLocked()
+	a.mu.Unlock()
+	defer a.removeSub(ch)
+
+	fmt.Fprintf(w, "data: %s\n\n", initial)
+	flusher.Flush()
+
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case data := <-ch:
+			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+				return
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func (a *App) handleStart(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	if err := a.Start(); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *App) handleStop(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	a.Stop()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var cfg Config
+	if !decodeJSON(w, r, &cfg) {
+		return
+	}
+	if err := a.UpdateConfig(cfg); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": a.state().Config})
+}
+
+func (a *App) handleKeywords(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		Word string `json:"word"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	line, err := a.GenerateKeyword(body.Word)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "line": line})
+}
+
+func (a *App) handleRawKeywords(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		Content string `json:"content"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	line, err := a.SaveRawKeywords(body.Content)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "line": line})
+}
+
+func (a *App) handlePrompt(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	if err := a.TestPrompt(); err != nil {
+		writeError(w, http.StatusConflict, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *App) handleLLMTest(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	msg, err := a.TestLLM(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+}
+
+func (a *App) handleMCPRefresh(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	msg, err := a.TestMCP(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+}
+
+func (a *App) handleClearLogs(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	a.ClearLogs()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *App) handleQuit(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		select {
+		case a.quit <- struct{}{}:
+		default:
+		}
+	}()
+}
+
+func requirePost(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 POST"))
+		return false
+	}
+	return true
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("请求格式错误: %w", err))
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, map[string]any{"error": err.Error()})
+}

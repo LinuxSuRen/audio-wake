@@ -1,0 +1,22 @@
+# Build output
+/audio-wake
+/dist/
+*.exe
+*.test
+*.out
+
+# Local runtime settings (may contain API keys and machine-specific paths)
+/settings.json
+
+# Downloaded speech models (large, not part of the source repository)
+/models/
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

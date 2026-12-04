@@ -1,0 +1,377 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// ToolInfo 是暴露给界面和模型看的 MCP 工具摘要。
+type ToolInfo struct {
+	Name        string `json:"name"`
+	Server      string `json:"server"`
+	Original    string `json:"original"`
+	Description string `json:"description"`
+	Args        string `json:"args"`
+}
+
+type mcpBinding struct {
+	session  *mcp.ClientSession
+	original string
+	info     ToolInfo
+}
+
+type mcpManager struct {
+	mu       sync.Mutex
+	sessions []*mcp.ClientSession
+	bindings map[string]mcpBinding
+	tools    []ToolInfo
+}
+
+type mcpReport struct {
+	Servers  int
+	Tools    int
+	Warnings []string
+}
+
+func newMCPManager() *mcpManager {
+	return &mcpManager{bindings: make(map[string]mcpBinding)}
+}
+
+// Connect 连接所有启用的 MCP 服务器，并缓存工具列表。
+func (m *mcpManager) Connect(ctx context.Context, cfg Config) mcpReport {
+	m.Close()
+	var rep mcpReport
+
+	for i, srv := range cfg.MCPServers {
+		if srv.Disabled {
+			continue
+		}
+		name := srv.Name
+		if name == "" {
+			name = fmt.Sprintf("server%d", i+1)
+		}
+		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		session, err := connectMCPSession(sctx, srv)
+		if err == nil {
+			var tools []*mcp.Tool
+			tools, err = listAllTools(sctx, session)
+			if err == nil {
+				m.mu.Lock()
+				m.sessions = append(m.sessions, session)
+				m.mu.Unlock()
+				rep.Servers++
+				for _, tool := range tools {
+					m.addTool(name, session, tool, cfg.LLMMaxTools, &rep)
+				}
+			}
+		}
+		cancel()
+		if err != nil {
+			if session != nil {
+				_ = session.Close()
+			}
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("MCP 服务器 %q 连接失败: %v", name, err))
+		}
+	}
+
+	m.mu.Lock()
+	sort.Slice(m.tools, func(i, j int) bool { return m.tools[i].Name < m.tools[j].Name })
+	rep.Tools = len(m.tools)
+	m.mu.Unlock()
+	return rep
+}
+
+func (m *mcpManager) addTool(server string, session *mcp.ClientSession, tool *mcp.Tool, maxTools int, rep *mcpReport) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.tools) >= maxTools {
+		if !strings.Contains(strings.Join(rep.Warnings, "\n"), "已达到工具上限") {
+			rep.Warnings = append(rep.Warnings,
+				fmt.Sprintf("已达到工具上限 %d，其余工具不会提供给模型", maxTools))
+		}
+		return
+	}
+
+	base := sanitizeMCPName(server) + "__" + sanitizeMCPName(tool.Name)
+	name := base
+	for n := 2; ; n++ {
+		if _, exists := m.bindings[name]; !exists {
+			break
+		}
+		name = fmt.Sprintf("%s_%d", base, n)
+	}
+	desc := clipText(tool.Description, 100)
+	if desc == "" {
+		desc = "（无描述）"
+	}
+	info := ToolInfo{
+		Name:        name,
+		Server:      server,
+		Original:    tool.Name,
+		Description: desc,
+		Args:        describeToolInput(tool.InputSchema),
+	}
+	m.bindings[name] = mcpBinding{session: session, original: tool.Name, info: info}
+	m.tools = append(m.tools, info)
+}
+
+func (m *mcpManager) Tools() []ToolInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]ToolInfo, len(m.tools))
+	copy(out, m.tools)
+	return out
+}
+
+func (m *mcpManager) Lookup(name string) (mcpBinding, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.bindings[name]
+	return b, ok
+}
+
+// Call 调用工具，返回文本结果和服务器是否标记为错误。
+func (m *mcpManager) Call(ctx context.Context, name string, args map[string]any) (string, bool, error) {
+	m.mu.Lock()
+	b, ok := m.bindings[name]
+	m.mu.Unlock()
+	if !ok {
+		return "", false, fmt.Errorf("未知工具: %s", name)
+	}
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	res, err := b.session.CallTool(cctx, &mcp.CallToolParams{
+		Name:      b.original,
+		Arguments: args,
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("调用工具 %s 失败: %w", name, err)
+	}
+	text := callResultText(res)
+	return text, res.IsError, nil
+}
+
+func (m *mcpManager) Close() {
+	m.mu.Lock()
+	sessions := m.sessions
+	m.sessions = nil
+	m.bindings = make(map[string]mcpBinding)
+	m.tools = nil
+	m.mu.Unlock()
+	for _, s := range sessions {
+		_ = s.Close()
+	}
+}
+
+func connectMCPSession(ctx context.Context, srv MCPServerConfig) (*mcp.ClientSession, error) {
+	client := mcp.NewClient(&mcp.Implementation{
+		Name:    "xiaopai",
+		Version: "0.2.0",
+	}, nil)
+
+	var transport mcp.Transport
+	if srv.URL != "" {
+		transport = &mcp.StreamableClientTransport{Endpoint: srv.URL}
+	} else {
+		cmd := exec.Command(srv.Command, srv.Args...)
+		if srv.Dir != "" {
+			cmd.Dir = srv.Dir
+		}
+		if len(srv.Env) > 0 {
+			cmd.Env = append(os.Environ(), srv.Env...)
+		}
+		if cmd.Stderr == nil {
+			cmd.Stderr = os.Stderr
+		}
+		transport = &mcp.CommandTransport{
+			Command:           cmd,
+			TerminateDuration: 500 * time.Millisecond,
+		}
+	}
+	return client.Connect(ctx, transport, nil)
+}
+
+func listAllTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool, error) {
+	var out []*mcp.Tool
+	params := &mcp.ListToolsParams{}
+	for {
+		res, err := session.ListTools(ctx, params)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, res.Tools...)
+		if res.NextCursor == "" || len(out) > 1000 {
+			return out, nil
+		}
+		params.Cursor = res.NextCursor
+	}
+}
+
+func callResultText(res *mcp.CallToolResult) string {
+	if res == nil {
+		return ""
+	}
+	var parts []string
+	for _, c := range res.Content {
+		if t, ok := c.(*mcp.TextContent); ok {
+			parts = append(parts, t.Text)
+			continue
+		}
+		if raw, err := c.MarshalJSON(); err == nil {
+			parts = append(parts, string(raw))
+		}
+	}
+	if len(parts) == 0 && res.StructuredContent != nil {
+		if raw, err := json.Marshal(res.StructuredContent); err == nil {
+			parts = append(parts, string(raw))
+		}
+	}
+	parts = dedupeTextParts(parts)
+	return clipText(strings.Join(parts, "\n"), 2000)
+}
+
+func dedupeTextParts(parts []string) []string {
+	norm := func(s string) string {
+		if strings.HasPrefix(s, `"`) {
+			var v string
+			if json.Unmarshal([]byte(s), &v) == nil {
+				return v
+			}
+		}
+		return s
+	}
+	var out []string
+	for _, p := range parts {
+		dup := false
+		for _, q := range out {
+			if norm(p) == norm(q) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func sanitizeMCPName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '-':
+			b.WriteRune(r)
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "srv"
+	}
+	return b.String()
+}
+
+// describeToolInput 把 JSON Schema 压成适合小模型阅读的一行参数说明。
+func describeToolInput(schema any) string {
+	if raw, ok := schema.(json.RawMessage); ok {
+		var v any
+		if json.Unmarshal(raw, &v) == nil {
+			schema = v
+		}
+	}
+	m, ok := schema.(map[string]any)
+	if !ok {
+		return ""
+	}
+	props, ok := m["properties"].(map[string]any)
+	if !ok || len(props) == 0 {
+		return "无"
+	}
+	required := stringSet(m["required"])
+	keys := make([]string, 0, len(props))
+	for k := range props {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var parts []string
+	for _, key := range keys {
+		typ := "any"
+		desc := ""
+		if pm, ok := props[key].(map[string]any); ok {
+			typ = schemaType(pm)
+			if d, ok := pm["description"].(string); ok {
+				desc = clipText(d, 60)
+			}
+			if enum, ok := pm["enum"].([]any); ok && len(enum) > 0 {
+				var vals []string
+				for _, v := range enum {
+					vals = append(vals, fmt.Sprint(v))
+				}
+				typ += ":" + strings.Join(vals, "|")
+			}
+		}
+		item := key + "(" + typ
+		if required[key] {
+			item += ",必填"
+		}
+		if desc != "" {
+			item += ":" + desc
+		}
+		item += ")"
+		parts = append(parts, item)
+	}
+	return clipText(strings.Join(parts, ", "), 240)
+}
+
+func schemaType(pm map[string]any) string {
+	switch v := pm["type"].(type) {
+	case string:
+		if v != "" {
+			return v
+		}
+	case []any:
+		var types []string
+		for _, x := range v {
+			types = append(types, fmt.Sprint(x))
+		}
+		if len(types) > 0 {
+			return strings.Join(types, "|")
+		}
+	}
+	if _, ok := pm["anyOf"]; ok {
+		return "any"
+	}
+	if _, ok := pm["oneOf"]; ok {
+		return "any"
+	}
+	return "any"
+}
+
+func stringSet(v any) map[string]bool {
+	out := make(map[string]bool)
+	switch list := v.(type) {
+	case []any:
+		for _, x := range list {
+			out[fmt.Sprint(x)] = true
+		}
+	case []string:
+		for _, x := range list {
+			out[x] = true
+		}
+	}
+	return out
+}

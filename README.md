@@ -1,0 +1,348 @@
+# 小派 · 离线语音助手
+
+默认全程本地运行；意图解析可选接在线大模型。带浏览器 UI，功能包括：
+
+- 实时唤醒词监听（sherpa-onnx KWS，开放词表，无需训练）
+- 唤醒后播放提示音，并把随后说的话转成文字（sherpa-onnx Paraformer）
+- 可视化状态：加载模型、监听、播放提示音、等待说话、录音、识别
+- 对话记录、试听提示音、清空记录
+- 界面修改唤醒词并自动生成 ppinyin 关键词
+- 界面调整等待时间、静音时长、最长录音、灵敏度
+- 可选：规则解析或本地/在线大模型理解说话意图，并调用 MCP 工具
+- 规则还可触发受控的本地命令（大模型不能执行命令），输出直接回到对话记录
+- 设置持久化到 `settings.json`
+
+音频采集/播放使用 PortAudio。模型均为 Apache-2.0。语义理解可以只用关键词规则，
+也可以接任意 OpenAI 兼容的本地或在线服务（llama.cpp、Ollama、OpenAI、DeepSeek 等）。
+
+## 运行
+
+```bash
+git clone https://github.com/LinuxSuRen/audio-wake.git
+cd audio-wake
+./scripts/download-models.sh
+go run .
+```
+
+`download-models.sh` 会从 sherpa-onnx 官方 release 下载约 120 MB 的唤醒和识别模型，
+放到 `models/`；已经存在时会跳过。模型文件较大，不随仓库提交。
+
+启动后会自动打开浏览器（默认 <http://127.0.0.1:8765>）。点击「开始监听」，
+说「小派」，听到提示音后说一句话，停顿约 1 秒即可看到识别结果。
+
+也可以先构建再运行：
+
+```bash
+go build -o audio-wake .
+./audio-wake
+```
+
+如果 8765 端口被占用，会自动换一个空闲端口，终端里会打印实际地址。
+
+### 命令行参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-addr` | `127.0.0.1:8765` | UI 监听地址 |
+| `-no-open` | `false` | 启动后不自动打开浏览器 |
+| `-config` | `settings.json` | 设置文件路径 |
+
+## 界面说明
+
+### 唤醒词
+
+输入 2～4 个中文字，点击「生成并保存」，会把唤醒词转换成 sherpa-onnx
+的 ppinyin 关键词写入 `keywords.txt`，并更新设置。重新开始监听后生效。
+
+两字词容易误触/漏检时，建议用「你好小派」这类三到四字词。
+
+多音字生成不准时，可以展开「模型与文件」，直接在「直接编辑关键词文件」里
+修改拼音并保存，每行末尾保留 `@唤醒词`。
+
+### 识别设置
+
+| 设置 | 默认值 | 说明 |
+| --- | --- | --- |
+| 等待开口 | `8s` | 唤醒后等待你开始说话的最长时间 |
+| 静音结束 | `1s` | 说完后停顿多久算一句话结束 |
+| 最长说话 | `10s` | 单次录音上限 |
+| 人声阈值 | `0.008` | 判断是否开始说话的 RMS 能量阈值 |
+| 唤醒阈值 | `0.25` | KWS 触发阈值 |
+
+设置只在未监听时可修改；保存后立即写入 `settings.json`，下次启动自动加载。
+删除 `settings.json` 可恢复默认值。仓库里的 `settings.example.json` 是一份示例配置，
+包含一条本地命令规则，可以复制为 `settings.json` 后修改；真实的 `settings.json`
+可能包含 API Key 和本机路径，已被 `.gitignore` 排除。
+
+### 语义理解与 MCP
+
+意图解析有四种模式，在界面里用「意图解析方式」选择：
+
+| 模式 | 行为 |
+| --- | --- |
+| 规则优先，大模型兜底 | 先匹配「意图规则」，未命中再请求大模型 |
+| 仅规则 | 只做关键词匹配，不需要模型服务，最快 |
+| 仅大模型 | 全部交给本地或在线大模型选择工具 |
+| 关闭 | 只做唤醒和语音识别，不调用工具（默认） |
+
+完整流程：
+
+```text
+唤醒 → ASR 文字 → 规则匹配（可选） → 大模型选择工具（可选） → MCP 调用 → 结果写入对话记录
+```
+
+#### 意图规则
+
+规则是一个 JSON 数组，按顺序匹配；任意 `keywords` 出现在识别文本里就算命中。
+`tool` 填 MCP 工具名，`服务器__工具` 或 `服务器.工具` 都可以。
+
+```json
+[
+  {
+    "name": "开客厅灯",
+    "keywords": ["打开客厅灯", "开客厅灯", "开灯"],
+    "tool": "home__turn_on",
+    "args": {"entity_id": "light.living_room"}
+  },
+  {
+    "name": "搜索",
+    "keywords": ["搜索", "查一下"],
+    "tool": "web__search",
+    "args": {"query": "{rest}"}
+  }
+]
+```
+
+`args` 里的字符串支持占位符：
+
+| 占位符 | 含义 |
+| --- | --- |
+| `{text}` | 完整识别文本 |
+| `{rest}` | 去掉命中的关键词后的剩余文本，适合搜索词 |
+| `{keyword}` | 实际命中的关键词 |
+
+加 `"disabled": true` 可以临时停用一条规则。匹配会忽略空格和常见标点，
+所以「打开客厅灯。」也能命中「打开客厅灯」。工具不存在或规则停用时自动跳过。
+
+#### 本地命令
+
+规则还可以直接执行本地命令，把输出写回对话记录。**只有关键词规则能触发命令，
+大模型解析路径完全不会执行命令**：
+
+```json
+[
+  {
+    "name": "查磁盘",
+    "keywords": ["查磁盘", "磁盘空间"],
+    "command": "df",
+    "commandArgs": ["-h"],
+    "timeoutMs": 5000
+  },
+  {
+    "name": "查天气",
+    "keywords": ["查天气"],
+    "command": "curl",
+    "commandArgs": ["-s", "https://wttr.in/{rest}?format=3"],
+    "timeoutMs": 15000
+  }
+]
+```
+
+| 字段 | 说明 |
+| --- | --- |
+| `command` | 要执行的程序，可以是绝对路径或 `PATH` 里的命令 |
+| `commandArgs` | 参数数组，支持 `{text}`、`{rest}`、`{keyword}` 占位符 |
+| `dir` | 可选的工作目录 |
+| `timeoutMs` | 超时，默认 `10000`，最大 `120000` |
+
+命令直接通过 `exec.Command` 启动，不经过 shell，所以 `|`、`>`、`*` 等不会被展开；
+需要管道时请写一个小脚本，把脚本路径填到 `command`。单次输出最多保留 64 KB，
+界面显示前 4000 个字符。规则里写了什么命令就会执行什么命令，请只添加自己确认过的
+命令，并尽量使用固定参数。
+
+`tool` 和 `command` 只能填一个；工具规则用 `args`，命令规则用 `commandArgs`。
+
+#### 大模型
+
+大模型只负责输出一个 JSON：
+
+```json
+{"tool": "home__turn_on", "arguments": {"entity_id": "light.living_room"}}
+```
+
+没有合适工具时输出 `{"tool":"none","arguments":{}}`。程序会优先用 JSON Schema
+约束输出；在线服务不接受时自动退回普通 JSON 提示词。
+
+支持任意 OpenAI 兼容接口：
+
+- 本地：llama.cpp 的 `llama-server`、Ollama、LM Studio 等。
+- 在线：OpenAI、DeepSeek、通义、Kimi 等兼容 `/v1/chat/completions` 的服务。
+
+在线服务通常需要 API Key，填在界面的「API Key」里，会以
+`Authorization: Bearer <key>` 发送；本地服务留空即可。使用在线服务时，识别出的
+文字会发送到对应服务商；介意隐私请用本地模型或只用规则模式。
+
+#### 推荐模型
+
+| 模型 | 体积（Q4_K_M） | 适用设备 | 说明 |
+| --- | --- | --- | --- |
+| Qwen2.5-0.5B-Instruct | 约 0.4 GB | Pi 4 / Pi 5 | 最省资源，短指令够用 |
+| Qwen3-0.6B | 约 0.5 GB | Pi 5 / Pi 4 8GB | 理解稍好，程序会关闭 thinking |
+| Qwen3-1.7B | 约 1.1 GB | Pi 5 8GB | 更准，但明显更慢 |
+
+树莓派 4GB 内存建议 0.5B，并把「最多工具」降到 6～8 个。实际速度取决于
+SD 卡、CPU 频率和工具数量；第一次请求要处理完整提示词，之后 llama.cpp 会
+复用提示词缓存，通常会快很多。
+
+#### 在树莓派上运行 llama.cpp
+
+```bash
+sudo apt install -y build-essential cmake git libcurl4-openssl-dev
+git clone https://github.com/ggml-org/llama.cpp
+cmake -S llama.cpp -B llama.cpp/build -DGGML_NATIVE=ON -DLLAMA_CURL=OFF
+cmake --build llama.cpp/build -j4 --target llama-server
+
+mkdir -p models/llm
+# 二选一；具体文件名以仓库为准
+# Qwen2.5-0.5B-Instruct GGUF
+hf download Qwen/Qwen2.5-0.5B-Instruct-GGUF --include "*q4_k_m.gguf" --local-dir models/llm
+# 或 Qwen3-0.6B GGUF
+hf download Qwen/Qwen3-0.6B-GGUF --include "*Q4_K_M.gguf" --local-dir models/llm
+```
+
+启动服务（以 Qwen3-0.6B 为例）：
+
+```bash
+./llama.cpp/build/bin/llama-server \
+  -m models/llm/Qwen3-0.6B-Q4_K_M.gguf \
+  --host 127.0.0.1 --port 8080 \
+  -c 2048 -t 4 --no-warmup \
+  --reasoning-budget 0
+```
+
+旧版 llama.cpp 没有 `--reasoning-budget` 时可以去掉；程序也会发送
+`chat_template_kwargs.enable_thinking=false`。
+
+#### 在界面里配置
+
+1. 选择「意图解析方式」。想用本地模型就先跑 `llama-server`，选「仅大模型」或「规则优先，大模型兜底」。
+2. 模型地址填 `http://127.0.0.1:8080`，模型名称可以随便填（llama-server 单模型时忽略）。
+   用在线服务时填完整地址，例如 `https://api.openai.com/v1`，再填 API Key。
+3. 点「测试模型」，确认能返回延迟。
+4. 需要规则解析时，在「意图规则（JSON）」里填规则。
+5. 在「MCP 服务器（JSON）」里填服务器，点「刷新工具」确认工具数量。
+6. 保存设置，然后开始监听。
+
+MCP 服务器格式：
+
+```json
+[
+  {
+    "name": "files",
+    "command": "npx",
+    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/pi/Documents"]
+  },
+  {
+    "name": "home",
+    "url": "http://127.0.0.1:3000/mcp"
+  },
+  {
+    "name": "old-server",
+    "command": "some-mcp-server",
+    "disabled": true
+  }
+]
+```
+
+- `command` / `args`：stdio 服务器，程序会把它作为子进程启动。
+- `url`：Streamable HTTP 服务器。
+- `env`：可选，写成 `["KEY=VALUE"]`。
+- `dir`：可选的工作目录。
+- 默认启用；加 `"disabled": true` 可暂时停用。
+- 工具会以 `服务器名__工具名` 的形式提供给模型，例如 `files__read_file`。
+
+工具描述尽量短、明确；工具越多，提示词越长，树莓派上越慢。默认最多 12 个工具，
+可以在界面调整。
+
+「识别后自动执行工具/命令」关闭时，程序只会在记录里显示准备调用什么，不会真的执行，
+适合先调提示词和工具描述。MCP 服务器和本地命令都会以当前用户权限运行，请只添加可信的
+服务器和命令。
+
+### 模型与文件
+
+展开「模型与文件」可以修改四个路径：
+
+```text
+models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20   # 唤醒模型
+models/paraformer-zh-small                            # 识别模型
+keywords.txt                                          # 关键词文件
+assets/received.s16                                   # 提示音（16k 单声道 s16le）
+```
+
+## 目录结构
+
+```text
+main.go                    程序入口、本地 HTTP 服务和浏览器启动
+app.go                     界面状态、REST API、SSE 实时推送、开始/停止控制
+engine.go                  KWS + ASR + PortAudio 音频状态机
+config.go                  设置读写、参数校验、中文唤醒词生成
+rules.go                   关键词规则意图解析（支持参数占位符）
+command.go                 规则触发的本地命令执行（无 shell、超时、输出截断）
+llm.go                     本地/在线大模型 JSON 意图解析（OpenAI 兼容接口）
+mcp.go                     MCP 客户端、工具发现与调用
+intent.go                  语义理解 worker、规则/模型调度、工具调用状态
+ui/                        内嵌的单页界面（HTML/CSS/JS）
+scripts/download-models.sh 下载官方唤醒和识别模型
+models/                    唤醒模型和识别模型（不提交到 Git）
+assets/                    提示音
+keywords.txt               当前关键词
+settings.example.json      示例设置
+```
+
+## 依赖
+
+macOS：
+
+```bash
+brew install portaudio
+go mod download
+```
+
+树莓派 / Debian：
+
+```bash
+sudo apt install -y portaudio19-dev
+go build -o audio-wake .
+```
+
+需要 Go 1.27（与 `go.mod` 一致）。ASR 模型目录中需要 `model.int8.onnx` 和
+`tokens.txt`；唤醒模型目录中需要 encoder/decoder/joiner 和 `tokens.txt`。
+`sherpa-onnx-go-linux` 已包含 aarch64 的预编译库，可以直接在 64 位树莓派上构建。
+
+模型也可以手动下载：
+
+```text
+唤醒模型（中文 + 英文）：
+https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20.tar.bz2
+
+识别模型（中文 + 英文）：
+https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2
+```
+
+解压后分别放到 `models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20` 和
+`models/paraformer-zh-small`。
+
+语义理解是可选功能：需要另行运行 `llama-server`；使用 npx 类 MCP 服务器时还需要
+Node.js。主程序本身不嵌入 llama.cpp，这样树莓派上不用编译大型 C++ 项目，也方便
+随时更换模型。
+
+## 说明
+
+- 模型来自 sherpa-onnx 官方发布包（Apache-2.0），此前通过 ModelScope 镜像下载。
+- 程序不包含任何 Python 代码，也不再依赖 `pyaudio`、`pypinyin` 或
+  `sherpa-onnx` 的 Python 包。
+- 关闭浏览器页面不会停止后端；请用界面右下角的「退出应用」或终端 `Ctrl+C`。
+
+## 许可证
+
+本项目使用 [Apache License 2.0](LICENSE)。模型和第三方依赖分别遵循其原始许可证。
