@@ -35,6 +35,10 @@ jobs:
             ca-certificates curl git build-essential pkg-config \
             portaudio19-dev patchelf unzip
       - uses: actions/checkout@v4
+      - name: Trust checkout for Go VCS metadata
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git status --porcelain
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
