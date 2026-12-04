@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -11,7 +12,20 @@ import (
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/sherpa_onnx"
 )
 
+type spokenMessage struct {
+	text         string
+	waitForReply bool
+}
+
 func (a *App) requestSpokenReply(ctx context.Context, question string) {
+	a.queueSpokenMessage(ctx, spokenMessage{text: question, waitForReply: true})
+}
+
+func (a *App) requestSpokenAnswer(ctx context.Context, answer string) {
+	a.queueSpokenMessage(ctx, spokenMessage{text: answer})
+}
+
+func (a *App) queueSpokenMessage(ctx context.Context, message spokenMessage) {
 	a.mu.Lock()
 	ch := a.voicePrompts
 	running := a.running
@@ -20,11 +34,11 @@ func (a *App) requestSpokenReply(ctx context.Context, question string) {
 		return
 	}
 	select {
-	case ch <- question:
+	case ch <- message:
 		a.mu.Unlock()
 	default:
 		a.mu.Unlock()
-		a.log("error", "语音提问队列已满，请查看文字提示并再次唤醒回答")
+		a.log("error", "语音播报队列已满，请查看文字提示")
 	}
 }
 
@@ -113,8 +127,9 @@ func spokenValue(value any) string {
 }
 
 type voiceSynthesizer struct {
-	dir string
-	tts *sherpa.OfflineTts
+	dir    string
+	engine string
+	tts    *sherpa.OfflineTts
 }
 
 func (v *voiceSynthesizer) close() {
@@ -124,6 +139,13 @@ func (v *voiceSynthesizer) close() {
 }
 
 func (v *voiceSynthesizer) speak(ctx context.Context, text string) error {
+	switch v.engine {
+	case "", ttsEngineSherpa:
+	case ttsEngineEspeak:
+		return speakWithEspeak(ctx, text)
+	default:
+		return fmt.Errorf("语音合成方式无效: %q", v.engine)
+	}
 	audio, err := v.generate(ctx, text)
 	if err != nil {
 		return err
@@ -133,6 +155,23 @@ func (v *voiceSynthesizer) speak(ctx context.Context, text string) error {
 		pcm[i] = int16(max(-1, min(1, sample)) * 32767)
 	}
 	return playPCMAtRate(ctx, pcm, audio.SampleRate)
+}
+
+func speakWithEspeak(ctx context.Context, text string) error {
+	cmd := exec.CommandContext(ctx, "espeak-ng", "-v", "cmn", "--stdin")
+	cmd.Stdin = strings.NewReader(text)
+	output := &limitedCommandOutput{limit: maxCommandOutput}
+	cmd.Stderr = output
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if message := strings.TrimSpace(output.String()); message != "" {
+			return fmt.Errorf("espeak-ng 播放失败: %w: %s", err, clipText(message, 300))
+		}
+		return fmt.Errorf("espeak-ng 播放失败: %w", err)
+	}
+	return nil
 }
 
 func (v *voiceSynthesizer) generate(ctx context.Context, text string) (*sherpa.GeneratedAudio, error) {
@@ -177,9 +216,8 @@ func (v *voiceSynthesizer) generate(ctx context.Context, text string) (*sherpa.G
 	return audio, nil
 }
 
-// listenAfterQuestion begins a follow-up only after successful playback.
-func listenAfterQuestion(ctx context.Context, question string, speak func(context.Context, string) error, frames <-chan []int16) error {
-	if err := speak(ctx, question); err != nil {
+func playSpokenMessage(ctx context.Context, message string, speak func(context.Context, string) error, frames <-chan []int16) error {
+	if err := speak(ctx, message); err != nil {
 		return err
 	}
 	timer := time.NewTimer(150 * time.Millisecond)

@@ -54,7 +54,7 @@
           <div class="card-head">
             <div>
               <h2>对话记录</h2>
-              <p class="sub">唤醒、识别结果和运行状态</p>
+              <p class="sub">唤醒、识别结果和运行状态；默认显示最近 10 条，向上滚动查看历史</p>
             </div>
             <span id="logCount" class="badge">0</span>
           </div>
@@ -117,6 +117,10 @@
               </label>
             </fieldset>
             <p class="hint">数值越大越不容易被环境声触发。</p>
+            <label class="switch-row">
+              <input id="readyPrompt" type="checkbox">
+              监听就绪时播放提示音
+            </label>
           </section>
 
           <section class="card">
@@ -209,6 +213,13 @@
                 <span class="chev">›</span>
               </summary>
               <div class="advanced-grid">
+                <label>
+                  语音合成方式
+                  <select id="ttsEngine">
+                    <option value="sherpa">离线模型（自然）</option>
+                    <option value="espeak-ng">eSpeak NG（快速，需安装）</option>
+                  </select>
+                </label>
                 <label>
                   唤醒模型目录
                   <input id="kwsDir" type="text" spellcheck="false">

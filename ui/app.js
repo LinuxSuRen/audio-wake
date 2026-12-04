@@ -22,9 +22,11 @@ const els = {
   maxSpeechSec: $("maxSpeechSec"),
   voiceThreshold: $("voiceThreshold"),
   keywordsThreshold: $("keywordsThreshold"),
+  readyPrompt: $("readyPrompt"),
   kwsDir: $("kwsDir"),
   asrDir: $("asrDir"),
   ttsDir: $("ttsDir"),
+  ttsEngine: $("ttsEngine"),
   keywordsFile: $("keywordsFile"),
   promptFile: $("promptFile"),
   keywordRaw: $("keywordRaw"),
@@ -54,7 +56,7 @@ const STATUS_META = {
   loading: { label: "加载模型", title: "正在加载模型…" },
   listening: { label: "监听唤醒词", title: "正在等待「小派」" },
   prompt: { label: "播放提示音", title: "已唤醒" },
-  speaking: { label: "语音提问", title: "正在提问…" },
+  speaking: { label: "语音播报", title: "正在播报…" },
   waiting: { label: "等待说话", title: "请说…" },
   hearing: { label: "正在聆听", title: "我在听" },
   recognizing: { label: "识别中", title: "正在识别…" },
@@ -70,6 +72,8 @@ const LOG_META = {
   info: { icon: "·", label: "状态" },
   error: { icon: "!", label: "错误" },
 };
+
+const VISIBLE_LOG_COUNT = 10;
 
 let state = null;
 let configInitialized = false;
@@ -115,7 +119,8 @@ function renderIntent(s) {
   const mode = (s.config && s.config.intentMode) || "off";
   let phase = "未启用";
   if (mode !== "off") {
-    phase = it.busy ? (it.phase === "calling" ? "正在执行…" : "正在理解…") : "待命";
+    const phases = { calling: "正在执行…", analyzing: "正在整理回答…" };
+    phase = it.busy ? (phases[it.phase] || "正在理解…") : "待命";
   }
   if (it.lastError) phase = "上次出错";
   els.intentPhase.textContent = phase;
@@ -185,6 +190,7 @@ function renderControls(s) {
 
   const lockSettings = s.running || s.testing;
   els.settingsFieldset.disabled = lockSettings;
+  els.readyPrompt.disabled = lockSettings;
   els.saveBtn.disabled = lockSettings;
   els.semanticSaveBtn.disabled = lockSettings;
   els.keywordBtn.disabled = lockSettings;
@@ -192,6 +198,7 @@ function renderControls(s) {
   els.keywordRaw.disabled = lockSettings;
   els.keywordRawBtn.disabled = lockSettings;
   els.ttsDir.disabled = lockSettings;
+  els.ttsEngine.disabled = lockSettings;
   els.promptBtn.disabled = lockSettings;
   els.intentMode.disabled = lockSettings;
   els.llmUrl.disabled = lockSettings;
@@ -216,9 +223,11 @@ function fillConfig(c) {
   els.maxSpeechSec.value = msToSec(c.maxSpeechMs);
   els.voiceThreshold.value = c.voiceThreshold;
   els.keywordsThreshold.value = c.keywordsThreshold;
+  els.readyPrompt.checked = c.readyPrompt !== false;
   els.kwsDir.value = c.kwsDir || "";
   els.asrDir.value = c.asrDir || "";
   els.ttsDir.value = c.ttsDir || "";
+  els.ttsEngine.value = c.ttsEngine || "sherpa";
   els.keywordsFile.value = c.keywordsFile || "";
   els.promptFile.value = c.promptFile || "";
   els.intentMode.value = c.intentMode || "off";
@@ -256,6 +265,7 @@ function renderLogs(logs) {
         <p>还没有记录</p>
         <span>开始监听并说「小派」试试</span>
       </div>`;
+    resizeLogViewport();
     return;
   }
 
@@ -275,8 +285,21 @@ function renderLogs(logs) {
         </div>`;
     })
     .join("");
+  resizeLogViewport();
+}
+
+function resizeLogViewport() {
+  const items = Array.from(els.logs.querySelectorAll(".log-item")).slice(-VISIBLE_LOG_COUNT);
+  if (!items.length) {
+    els.logs.style.removeProperty("max-height");
+    return;
+  }
+  const height = items.reduce((sum, item) => sum + item.getBoundingClientRect().height, 0);
+  els.logs.style.maxHeight = `${height}px`;
   els.logs.scrollTop = els.logs.scrollHeight;
 }
+
+new ResizeObserver(resizeLogViewport).observe(els.logs);
 
 async function api(path, body) {
   const res = await fetch(path, {
@@ -305,9 +328,11 @@ function collectConfig() {
     maxSpeechMs: secToMs(els.maxSpeechSec.value),
     voiceThreshold: Number(els.voiceThreshold.value),
     keywordsThreshold: Number(els.keywordsThreshold.value),
+    readyPrompt: els.readyPrompt.checked,
     kwsDir: els.kwsDir.value.trim(),
     asrDir: els.asrDir.value.trim(),
     ttsDir: els.ttsDir.value.trim(),
+    ttsEngine: els.ttsEngine.value,
     keywordsFile: els.keywordsFile.value.trim(),
     promptFile: els.promptFile.value.trim(),
     intentMode: els.intentMode.value,

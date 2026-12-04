@@ -92,7 +92,7 @@ jobs:
           if grep -q 'not found' dependencies.txt; then
             exit 1
           fi
-          ./audio-wake -no-open -addr 127.0.0.1:8765 >server.log 2>&1 &
+          ./audio-wake -no-open -auto-start=false -addr 127.0.0.1:8765 >server.log 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
           for attempt in {1..30}; do

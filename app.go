@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -53,7 +54,7 @@ type App struct {
 	intentCh     chan string
 	intentDone   chan struct{}
 	intentCancel context.CancelFunc
-	voicePrompts chan string
+	voicePrompts chan spokenMessage
 }
 
 func newApp(cfg Config, cfgPath string) *App {
@@ -108,7 +109,7 @@ func (a *App) Start() error {
 		a.intentCancel = intentCancel
 		a.intentCh = intentJobs
 		a.intentDone = intentDone
-		a.voicePrompts = make(chan string, 1)
+		a.voicePrompts = make(chan spokenMessage, 1)
 	}
 	a.addLogLocked("info", "正在启动…")
 	a.mu.Unlock()
@@ -133,6 +134,7 @@ func (a *App) Start() error {
 		case err != nil && ctx.Err() == nil:
 			a.status = "error"
 			a.addLogLocked("error", err.Error())
+			log.Printf("监听失败: %v", err)
 		default:
 			a.status = "idle"
 			a.addLogLocked("info", "已停止监听")
@@ -406,7 +408,7 @@ var statusTips = map[string]string{
 	"loading":     "正在加载唤醒和识别模型…",
 	"listening":   "正在等待唤醒词。",
 	"prompt":      "已唤醒，正在播放提示音。",
-	"speaking":    "正在播放问题，请稍后回答。",
+	"speaking":    "正在播放语音，请稍候。",
 	"waiting":     "请说话，我在听。",
 	"hearing":     "正在录音，停顿后自动识别。",
 	"recognizing": "正在把刚才的话转成文字…",
@@ -506,7 +508,7 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
 	}
-	var cfg Config
+	cfg := Config{ReadyPrompt: true}
 	if !decodeJSON(w, r, &cfg) {
 		return
 	}

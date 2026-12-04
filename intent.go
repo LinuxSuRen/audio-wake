@@ -122,7 +122,11 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 			d.add("user", text)
 			if pending.fromRule {
 				a.setIntentSource("rule", "")
-				a.callIntentTool(ctx, mgr, cfg, pending.tool, pending.args)
+				if client != nil && cfg.IntentUsesLLM() {
+					a.executeDialogueTool(ctx, client, mgr, cfg, d, pending.tool, pending.args)
+				} else {
+					a.callIntentTool(ctx, mgr, cfg, pending.tool, pending.args)
+				}
 			} else {
 				a.setIntentSource("llm", "")
 				a.executeDialogueTool(ctx, client, mgr, cfg, d, pending.tool, pending.args)
@@ -142,7 +146,7 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 	if len(d.messages) > 0 && cfg.IntentUsesLLM() {
 		a.setIntentSource("llm", "")
 		d.add("user", text)
-		a.continueDialogue(ctx, client, mgr, cfg, d)
+		a.continueDialogue(ctx, client, mgr, cfg, d, false)
 		return
 	}
 
@@ -187,12 +191,19 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 		}
 		a.setIntentSource("llm", "")
 		d.add("user", text)
-		a.continueDialogue(ctx, client, mgr, cfg, d)
+		a.continueDialogue(ctx, client, mgr, cfg, d, false)
 		return
 	}
 
+	if client != nil && cfg.IntentUsesLLM() && cfg.MCPAutoRun {
+		d.add("user", text)
+	}
 	if binding, ok := mgr.Lookup(tool); ok && cfg.MCPAutoRun && !binding.info.ReadOnly {
 		a.requestToolConfirmation(ctx, d, binding.info, args, true)
+		return
+	}
+	if client != nil && cfg.IntentUsesLLM() && cfg.MCPAutoRun {
+		a.executeDialogueTool(ctx, client, mgr, cfg, d, tool, args)
 		return
 	}
 	a.callIntentTool(ctx, mgr, cfg, tool, args)
