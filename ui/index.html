@@ -185,7 +185,7 @@
                 <button id="mcpRefreshBtn" class="secondary small">刷新工具</button>
               </div>
               <textarea id="mcpServers" rows="6" spellcheck="false" placeholder='[{"name":"files","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/tmp"]}]'></textarea>
-              <p class="hint">stdio 填 command/args，HTTP 填 url；默认启用，加 "disabled": true 可停用。</p>
+              <p class="hint">支持数组或以服务器名为键的对象；stdio 填 command/args，HTTP 填 url，可用 headers 配置认证请求头。默认启用，加 "disabled": true 可停用。</p>
             </div>
 
             <div id="intentStatus" class="intent-status">
@@ -198,7 +198,7 @@
             <div id="intentTools" class="intent-tools"></div>
 
             <div class="semantic-actions">
-              <button id="llmTestBtn" class="ghost small">测试模型</button>
+              <button id="llmTestBtn" class="ghost small">测试连接</button>
             </div>
           </section>
 
@@ -216,6 +216,10 @@
                 <label>
                   识别模型目录
                   <input id="asrDir" type="text" spellcheck="false">
+                </label>
+                <label>
+                  语音合成模型目录
+                  <input id="ttsDir" type="text" spellcheck="false">
                 </label>
                 <label>
                   关键词文件

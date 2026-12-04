@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -67,17 +68,23 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan strin
 	if cfg.IntentUsesLLM() {
 		client = newLLMClient(cfg)
 	}
+	d := &dialogue{}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case text := <-jobs:
-			a.runIntent(ctx, client, mgr, cfg, text)
+			a.discardQueuedQuestion(ctx)
+			a.runIntentDialogue(ctx, client, mgr, cfg, text, d)
 		}
 	}
 }
 
 func (a *App) runIntent(ctx context.Context, client *llmClient, mgr *mcpManager, cfg Config, text string) {
+	a.runIntentDialogue(ctx, client, mgr, cfg, text, &dialogue{})
+}
+
+func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcpManager, cfg Config, text string, d *dialogue) {
 	a.mu.Lock()
 	a.intent.Busy = true
 	a.intent.Phase = "thinking"
@@ -93,6 +100,51 @@ func (a *App) runIntent(ctx context.Context, client *llmClient, mgr *mcpManager,
 	a.log("intent", "正在理解："+clipText(text, 80))
 
 	tools := mgr.Tools()
+
+	pendingExpired := d.pending != nil && time.Now().After(d.pending.expiresAt)
+	dialogueExpired := !d.lastAt.IsZero() && time.Since(d.lastAt) > dialogueIdleTimeout
+	if pendingExpired || dialogueExpired {
+		hadPending := d.pending != nil
+		*d = dialogue{}
+		if hadPending {
+			a.log("intent", "待确认操作已过期，不会执行")
+			if confirmationResponse(text) == 1 {
+				a.finishIntent("", "", "待确认操作已过期，请重新提出请求。", nil)
+				return
+			}
+		}
+	}
+	if d.pending != nil {
+		pending := d.pending
+		d.pending = nil
+		switch confirmationResponse(text) {
+		case 1:
+			d.add("user", text)
+			if pending.fromRule {
+				a.setIntentSource("rule", "")
+				a.callIntentTool(ctx, mgr, cfg, pending.tool, pending.args)
+			} else {
+				a.setIntentSource("llm", "")
+				a.executeDialogueTool(ctx, client, mgr, cfg, d, pending.tool, pending.args)
+			}
+			return
+		case -1:
+			d.add("user", text)
+			d.add("assistant", "已取消待确认的工具调用。")
+			a.log("intent", "已取消工具调用")
+			a.finishIntent("", "", "已取消工具调用", nil)
+			return
+		default:
+			d.add("assistant", "此前待确认的工具调用已取消，用户正在修改或重新提出请求。")
+		}
+	}
+	// A clarification or correction continues the dialogue before trying keyword rules.
+	if len(d.messages) > 0 && cfg.IntentUsesLLM() {
+		a.setIntentSource("llm", "")
+		d.add("user", text)
+		a.continueDialogue(ctx, client, mgr, cfg, d)
+		return
+	}
 
 	var (
 		tool string
@@ -118,6 +170,12 @@ func (a *App) runIntent(ctx context.Context, client *llmClient, mgr *mcpManager,
 	}
 
 	if tool == "" {
+		if cfg.IntentUsesLLM() && len(tools) == 0 {
+			msg := "没有发现可用的 MCP 工具，请检查服务器连接并刷新工具。"
+			a.log("intent", "没有可用的 MCP 工具，未执行大模型工具选择")
+			a.finishIntent("", "", msg, nil)
+			return
+		}
 		if !cfg.IntentUsesLLM() {
 			a.log("intent", "没有匹配的规则")
 			a.finishIntent("", "", "没有匹配的规则", nil)
@@ -128,23 +186,28 @@ func (a *App) runIntent(ctx context.Context, client *llmClient, mgr *mcpManager,
 			return
 		}
 		a.setIntentSource("llm", "")
-		a.log("intent", "交给大模型选择工具")
-		res, err := client.Route(ctx, text, tools)
-		if err != nil {
-			if ctx.Err() == nil {
-				a.finishIntent("", "", "", err)
-			}
-			return
-		}
-		if res.Tool == "" || res.Tool == "none" {
-			a.log("intent", "没有找到合适的工具")
-			a.finishIntent("", "", "没有匹配的工具", nil)
-			return
-		}
-		tool, args = res.Tool, res.Arguments
+		d.add("user", text)
+		a.continueDialogue(ctx, client, mgr, cfg, d)
+		return
 	}
 
+	if binding, ok := mgr.Lookup(tool); ok && cfg.MCPAutoRun && !binding.info.ReadOnly {
+		a.requestToolConfirmation(ctx, d, binding.info, args, true)
+		return
+	}
 	a.callIntentTool(ctx, mgr, cfg, tool, args)
+}
+
+func describeAvailableMCPTools(tools []ToolInfo) string {
+	items := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		item := tool.Name
+		if tool.Description != "" {
+			item += "（" + tool.Description + "）"
+		}
+		items = append(items, item)
+	}
+	return "我当前可以使用以下 MCP 工具：" + strings.Join(items, "；")
 }
 
 func (a *App) setIntentSource(source, rule string) {
@@ -257,15 +320,31 @@ func (a *App) TestLLM(ctx context.Context) (string, error) {
 	a.mu.Lock()
 	cfg := a.cfg
 	a.mu.Unlock()
+	return a.TestLLMConfig(ctx, cfg)
+}
+
+func (a *App) TestLLMConfig(ctx context.Context, cfg Config) (string, error) {
+	cfg.LLMURL = strings.TrimSpace(cfg.LLMURL)
+	cfg.LLMModel = strings.TrimSpace(cfg.LLMModel)
+	cfg.LLMAPIKey = strings.TrimSpace(cfg.LLMAPIKey)
+	if err := validateHTTPURL(cfg.LLMURL); err != nil {
+		return "", fmt.Errorf("LLM 地址无效: %w", err)
+	}
+	if cfg.LLMModel == "" {
+		return "", fmt.Errorf("模型名称不能为空")
+	}
+	if cfg.LLMTimeoutMS < 1000 || cfg.LLMTimeoutMS > 120000 {
+		return "", fmt.Errorf("模型连接超时需在 1～120 秒之间")
+	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.LLMTimeoutMS)*time.Millisecond)
 	defer cancel()
 	client := newLLMClient(cfg)
 	latency, err := client.Ping(ctx)
 	if err != nil {
-		a.log("error", "模型测试失败: "+err.Error())
+		a.log("error", "模型连接测试失败: "+err.Error())
 		return "", err
 	}
-	msg := fmt.Sprintf("模型可用，延迟 %d ms", latency.Milliseconds())
+	msg := fmt.Sprintf("模型连接成功：聊天补全接口可用，模型 %s 返回有效 JSON，耗时 %d ms", cfg.LLMModel, latency.Milliseconds())
 	a.log("info", msg)
 	return msg, nil
 }

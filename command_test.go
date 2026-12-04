@@ -120,7 +120,7 @@ func TestLLMPathNeverRunsCommandRules(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"choices":[{"message":{"content":"{\"tool\":\"none\",\"arguments\":{}}"}}]}`)
+		io.WriteString(w, `{"choices":[{"message":{"content":"{\"action\":\"reply\",\"text\":\"无法执行本地命令\"}"}}]}`)
 	}))
 	defer srv.Close()
 
@@ -139,10 +139,14 @@ func TestLLMPathNeverRunsCommandRules(t *testing.T) {
 
 	app := newApp(cfg, filepath.Join(t.TempDir(), "settings.json"))
 	mgr := newMCPManager()
+	mgr.tools = []ToolInfo{{Name: "dummy__tool", Description: "测试工具"}}
 	app.runIntent(context.Background(), newLLMClient(cfg), mgr, cfg, "创建文件")
 
 	if got := app.state().Intent.Source; got != "llm" {
 		t.Fatalf("Source = %q, want llm", got)
+	}
+	if got := app.state().Intent.LastError; got != "" {
+		t.Fatalf("LastError = %q", got)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("大模型路径不应执行命令: %v", err)

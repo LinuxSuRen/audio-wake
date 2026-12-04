@@ -53,6 +53,7 @@ type App struct {
 	intentCh     chan string
 	intentDone   chan struct{}
 	intentCancel context.CancelFunc
+	voicePrompts chan string
 }
 
 func newApp(cfg Config, cfgPath string) *App {
@@ -107,6 +108,7 @@ func (a *App) Start() error {
 		a.intentCancel = intentCancel
 		a.intentCh = intentJobs
 		a.intentDone = intentDone
+		a.voicePrompts = make(chan string, 1)
 	}
 	a.addLogLocked("info", "正在启动…")
 	a.mu.Unlock()
@@ -126,6 +128,7 @@ func (a *App) Start() error {
 		a.intentCancel = nil
 		a.intentCh = nil
 		a.intentDone = nil
+		a.voicePrompts = nil
 		switch {
 		case err != nil && ctx.Err() == nil:
 			a.status = "error"
@@ -155,6 +158,7 @@ func (a *App) Stop() {
 	a.intentCancel = nil
 	a.intentCh = nil
 	a.intentDone = nil
+	a.voicePrompts = nil
 	a.status = "stopping"
 	a.mu.Unlock()
 	a.broadcast()
@@ -402,6 +406,7 @@ var statusTips = map[string]string{
 	"loading":     "正在加载唤醒和识别模型…",
 	"listening":   "正在等待唤醒词。",
 	"prompt":      "已唤醒，正在播放提示音。",
+	"speaking":    "正在播放问题，请稍后回答。",
 	"waiting":     "请说话，我在听。",
 	"hearing":     "正在录音，停顿后自动识别。",
 	"recognizing": "正在把刚才的话转成文字…",
@@ -563,7 +568,31 @@ func (a *App) handleLLMTest(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
 	}
-	msg, err := a.TestLLM(r.Context())
+	var body struct {
+		LLMURL       *string `json:"llmUrl"`
+		LLMModel     *string `json:"llmModel"`
+		LLMAPIKey    *string `json:"llmApiKey"`
+		LLMTimeoutMS *int    `json:"llmTimeoutMs"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	if body.LLMURL != nil {
+		cfg.LLMURL = *body.LLMURL
+	}
+	if body.LLMModel != nil {
+		cfg.LLMModel = *body.LLMModel
+	}
+	if body.LLMAPIKey != nil {
+		cfg.LLMAPIKey = *body.LLMAPIKey
+	}
+	if body.LLMTimeoutMS != nil {
+		cfg.LLMTimeoutMS = *body.LLMTimeoutMS
+	}
+	msg, err := a.TestLLMConfig(r.Context(), cfg)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

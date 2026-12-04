@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"sort"
@@ -20,8 +21,11 @@ type ToolInfo struct {
 	Name        string `json:"name"`
 	Server      string `json:"server"`
 	Original    string `json:"original"`
+	Title       string `json:"title,omitempty"`
 	Description string `json:"description"`
 	Args        string `json:"args"`
+	InputSchema any    `json:"inputSchema,omitempty"`
+	ReadOnly    bool   `json:"readOnly,omitempty"`
 }
 
 type mcpBinding struct {
@@ -118,8 +122,11 @@ func (m *mcpManager) addTool(server string, session *mcp.ClientSession, tool *mc
 		Name:        name,
 		Server:      server,
 		Original:    tool.Name,
+		Title:       tool.Title,
 		Description: desc,
 		Args:        describeToolInput(tool.InputSchema),
+		InputSchema: tool.InputSchema,
+		ReadOnly:    tool.Annotations != nil && tool.Annotations.ReadOnlyHint,
 	}
 	m.bindings[name] = mcpBinding{session: session, original: tool.Name, info: info}
 	m.tools = append(m.tools, info)
@@ -181,7 +188,14 @@ func connectMCPSession(ctx context.Context, srv MCPServerConfig) (*mcp.ClientSes
 
 	var transport mcp.Transport
 	if srv.URL != "" {
-		transport = &mcp.StreamableClientTransport{Endpoint: srv.URL}
+		var httpClient *http.Client
+		if len(srv.Headers) > 0 {
+			httpClient = &http.Client{Transport: mcpHeaderTransport{
+				base:    http.DefaultTransport,
+				headers: srv.Headers,
+			}}
+		}
+		transport = &mcp.StreamableClientTransport{Endpoint: srv.URL, HTTPClient: httpClient}
 	} else {
 		cmd := exec.Command(srv.Command, srv.Args...)
 		if srv.Dir != "" {
@@ -199,6 +213,23 @@ func connectMCPSession(ctx context.Context, srv MCPServerConfig) (*mcp.ClientSes
 		}
 	}
 	return client.Connect(ctx, transport, nil)
+}
+
+type mcpHeaderTransport struct {
+	base    http.RoundTripper
+	headers map[string]string
+}
+
+func (t mcpHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	cloned.Header = req.Header.Clone()
+	if cloned.Header == nil {
+		cloned.Header = make(http.Header)
+	}
+	for name, value := range t.headers {
+		cloned.Header.Set(name, value)
+	}
+	return t.base.RoundTrip(cloned)
 }
 
 func listAllTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool, error) {
