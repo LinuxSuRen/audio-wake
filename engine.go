@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -42,6 +43,17 @@ func playPCM(pcm []int16) error {
 	return playPCMAtRate(context.Background(), pcm, sampleRate)
 }
 
+func handlePromptPlaybackError(a *App, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, portaudio.OutputUnderflowed) {
+		a.log("error", fmt.Sprintf("播放提示音时输出缓冲不足，将继续监听: %v", err))
+		return nil
+	}
+	return fmt.Errorf("播放提示音失败: %w", err)
+}
+
 func playPCMAtRate(ctx context.Context, pcm []int16, rate int) error {
 	out := make([]int16, frameSize)
 	stream, err := portaudio.OpenDefaultStream(0, 1, float64(rate), len(out), &out)
@@ -54,6 +66,11 @@ func playPCMAtRate(ctx context.Context, pcm []int16, rate int) error {
 	}
 	defer stream.Stop()
 
+	return writePCM(ctx, pcm, out, stream.Write)
+}
+
+func writePCM(ctx context.Context, pcm, out []int16, write func() error) error {
+	var underflow error
 	for i := 0; i < len(pcm); {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -64,12 +81,15 @@ func playPCMAtRate(ctx context.Context, pcm []int16, rate int) error {
 		}
 		clear(out)
 		copy(out, pcm[i:i+n])
-		if err := stream.Write(); err != nil {
-			return err
+		if err := write(); err != nil {
+			if !errors.Is(err, portaudio.OutputUnderflowed) {
+				return err
+			}
+			underflow = err
 		}
 		i += n
 	}
-	return nil
+	return underflow
 }
 
 func requireFile(path, desc string) error {
@@ -201,6 +221,25 @@ func drainFrames(frames <-chan []int16) {
 	}
 }
 
+func playReadyPrompt(ctx context.Context, enabled bool, play func() error, frames <-chan []int16) error {
+	if !enabled {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := play()
+	timer := time.NewTimer(150 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		drainFrames(frames)
+		return err
+	}
+}
+
 func runEngine(ctx context.Context, c Config, a *App) error {
 	a.setStatus("loading")
 	a.log("info", "正在加载唤醒模型和识别模型…")
@@ -255,9 +294,21 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 	a.mu.Lock()
 	voicePrompts := a.voicePrompts
 	a.mu.Unlock()
-	synth := &voiceSynthesizer{dir: c.TTSDir}
+	synth := &voiceSynthesizer{dir: c.TTSDir, engine: c.TTSEngine}
 	defer synth.close()
 
+	if err := playReadyPrompt(ctx, c.ReadyPrompt, func() error {
+		return playPCMAtRate(ctx, prompt, sampleRate)
+	}, frames); err != nil && ctx.Err() == nil {
+		if errors.Is(err, portaudio.OutputUnderflowed) {
+			a.log("error", fmt.Sprintf("就绪提示音播放时输出缓冲不足: %v", err))
+		} else {
+			a.log("error", fmt.Sprintf("播放就绪提示音失败: %v", err))
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	a.setStatus("listening")
 	a.log("info", fmt.Sprintf("正在监听「%s」", c.WakeWord))
 
@@ -279,12 +330,12 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 		select {
 		case <-ctx.Done():
 			break
-		case question := <-voicePrompts:
+		case message := <-voicePrompts:
 			a.setStatus("speaking")
-			err := listenAfterQuestion(ctx, question, synth.speak, frames)
+			err := playSpokenMessage(ctx, message.text, synth.speak, frames)
 			if err != nil {
 				if ctx.Err() == nil {
-					a.log("error", fmt.Sprintf("语音提问失败: %v。请查看文字提示并再次唤醒回答", err))
+					a.log("error", fmt.Sprintf("语音播报失败: %v。请查看文字提示", err))
 					drainFrames(frames)
 					spotter.Reset(kwStream)
 					state = stateWake
@@ -293,6 +344,11 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 				continue
 			}
 			spotter.Reset(kwStream)
+			if !message.waitForReply {
+				state = stateWake
+				a.setStatus("listening")
+				continue
+			}
 			a.setStatus("waiting")
 			a.log("info", "请直接回答…")
 			speech = nil
@@ -318,8 +374,8 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 
 			case statePrompt:
 				a.setStatus("prompt")
-				if err := playPCM(prompt); err != nil {
-					return fmt.Errorf("播放提示音失败: %w", err)
+				if err := handlePromptPlaybackError(a, playPCM(prompt)); err != nil {
+					return err
 				}
 				// 等输出缓冲里的尾音播完，再丢弃播放期间采集到的声音，
 				// 避免把自己的提示音当成用户说话。
