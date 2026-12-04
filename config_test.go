@@ -60,6 +60,7 @@ func TestSaveConfigRestrictsFilePermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("file mode bits are not portable on Windows")
 	}
+
 	path := filepath.Join(t.TempDir(), "settings.json")
 	if err := saveConfig(path, defaultConfig()); err != nil {
 		t.Fatalf("saveConfig: %v", err)
@@ -70,5 +71,39 @@ func TestSaveConfigRestrictsFilePermissions(t *testing.T) {
 	}
 	if got := info.Mode().Perm(); got != 0o600 {
 		t.Fatalf("settings mode = %04o, want 0600", got)
+	}
+}
+
+func TestReadyPromptConfigDefaultAndPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil || !cfg.ReadyPrompt {
+		t.Fatalf("legacy config: readyPrompt = %v, err = %v", cfg.ReadyPrompt, err)
+	}
+	cfg.ReadyPrompt = false
+	if err := saveConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadConfig(path)
+	if err != nil || cfg.ReadyPrompt {
+		t.Fatalf("saved config: readyPrompt = %v, err = %v", cfg.ReadyPrompt, err)
+	}
+}
+
+func TestTTSEngineConfig(t *testing.T) {
+	cfg := defaultConfig()
+	if cfg.TTSEngine != ttsEngineSherpa {
+		t.Fatalf("default TTS engine = %q", cfg.TTSEngine)
+	}
+	cfg.TTSEngine = ttsEngineEspeak
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("espeak-ng config: %v", err)
+	}
+	cfg.TTSEngine = "invalid"
+	if err := cfg.validate(); err == nil {
+		t.Fatal("invalid TTS engine was accepted")
 	}
 }

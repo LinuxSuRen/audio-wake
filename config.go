@@ -40,6 +40,8 @@ const (
 	intentModeHybrid = "hybrid"
 
 	defaultIntentMode = intentModeOff
+	ttsEngineSherpa   = "sherpa"
+	ttsEngineEspeak   = "espeak-ng"
 )
 
 // MCPServerConfig 描述一个 MCP 服务器：stdio 用 command/args，HTTP 用 url 和可选 headers。
@@ -76,7 +78,9 @@ type Config struct {
 	KeywordsFile      string  `json:"keywordsFile"`
 	AsrDir            string  `json:"asrDir"`
 	TTSDir            string  `json:"ttsDir"`
+	TTSEngine         string  `json:"ttsEngine"`
 	PromptFile        string  `json:"promptFile"`
+	ReadyPrompt       bool    `json:"readyPrompt"`
 	WakeWord          string  `json:"wakeWord"`
 	WaitMS            int     `json:"waitMs"`
 	SilenceMS         int     `json:"silenceMs"`
@@ -165,7 +169,9 @@ func defaultConfig() Config {
 		KeywordsFile:      defaultKeywordsFile,
 		AsrDir:            defaultAsrDir,
 		TTSDir:            defaultTTSDir,
+		TTSEngine:         ttsEngineSherpa,
 		PromptFile:        defaultPromptFile,
+		ReadyPrompt:       true,
 		WakeWord:          defaultWakeWord,
 		WaitMS:            defaultWaitMS,
 		SilenceMS:         defaultSilenceMS,
@@ -226,6 +232,10 @@ func (c *Config) normalize() {
 	c.AsrDir = strings.TrimSpace(c.AsrDir)
 	c.TTSDir = strings.TrimSpace(c.TTSDir)
 	c.PromptFile = strings.TrimSpace(c.PromptFile)
+	c.TTSEngine = strings.TrimSpace(c.TTSEngine)
+	if c.TTSEngine == "" {
+		c.TTSEngine = ttsEngineSherpa
+	}
 	c.WakeWord = strings.TrimSpace(c.WakeWord)
 	c.IntentMode = strings.TrimSpace(c.IntentMode)
 	c.LLMURL = strings.TrimSpace(c.LLMURL)
@@ -321,6 +331,11 @@ func (c *Config) normalize() {
 }
 
 func (c Config) validate() error {
+	switch c.TTSEngine {
+	case ttsEngineSherpa, ttsEngineEspeak:
+	default:
+		return fmt.Errorf("语音合成方式无效: %q", c.TTSEngine)
+	}
 	if c.WaitMS < 1000 || c.WaitMS > 60000 {
 		return fmt.Errorf("等待开口时间需在 1～60 秒之间")
 	}

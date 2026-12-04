@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -71,7 +72,7 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	defer mgr.Close()
 	app := newApp(cfg, "")
 	app.running = true
-	app.voicePrompts = make(chan string, 1)
+	app.voicePrompts = make(chan spokenMessage, 1)
 	client := newLLMClient(cfg)
 	d := &dialogue{}
 
@@ -81,8 +82,8 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	}
 	select {
 	case question := <-app.voicePrompts:
-		if !strings.Contains(question, "哪个设备") {
-			t.Fatalf("spoken clarification = %q", question)
+		if !strings.Contains(question.text, "哪个设备") || !question.waitForReply {
+			t.Fatalf("spoken clarification = %+v", question)
 		}
 	default:
 		t.Fatal("clarification was not queued for speech")
@@ -99,8 +100,8 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	}
 	select {
 	case question := <-app.voicePrompts:
-		if !strings.Contains(question, "灯") || !strings.Contains(question, "打开") {
-			t.Fatalf("spoken confirmation = %q", question)
+		if !strings.Contains(question.text, "灯") || !strings.Contains(question.text, "打开") || !question.waitForReply {
+			t.Fatalf("spoken confirmation = %+v", question)
 		}
 	default:
 		t.Fatal("confirmation was not queued for speech")
@@ -111,6 +112,14 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	}
 	if got := app.state().Intent.LastResult; got != "灯已打开。" {
 		t.Fatalf("final response = %q", got)
+	}
+	select {
+	case answer := <-app.voicePrompts:
+		if answer.text != "灯已打开。" || answer.waitForReply {
+			t.Fatalf("spoken answer = %+v", answer)
+		}
+	default:
+		t.Fatal("tool result answer was not queued")
 	}
 	if !strings.Contains(requests[3], "灯已打开") {
 		t.Fatalf("tool result not sent to model: %s", requests[3])
@@ -187,10 +196,269 @@ func TestDialogueInvalidDecisionsAreBounded(t *testing.T) {
 	cfg.LLMURL = srv.URL
 	d := &dialogue{}
 	d.add("user", "你好")
-	if _, err := newLLMClient(cfg).decide(context.Background(), d, nil); err == nil {
+	if _, err := newLLMClient(cfg).decide(context.Background(), d, nil, false); err == nil {
 		t.Fatal("invalid responses were accepted")
 	}
 	if requests != 2 {
 		t.Fatalf("requests = %d, want 2", requests)
+	}
+}
+
+func TestTemperatureToolResultIsSpoken(t *testing.T) {
+	for _, mode := range []string{intentModeLLM, intentModeHybrid} {
+		t.Run(mode, func(t *testing.T) {
+			server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+			var calls atomic.Int32
+			mcp.AddTool(server, &mcp.Tool{
+				Name: "read_sensor", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+			}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+				calls.Add(1)
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{
+					Text: `{"id":"28-test","reading":{"celsius":23.5},"cpu_temperature":51.2,"at":"2026-12-04T12:00:00Z"}`,
+				}}}, nil, nil
+			})
+			mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+			defer mcpHTTP.Close()
+
+			var requests []string
+			llmHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct {
+					Messages []dialogueMessage `json:"messages"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Errorf("decode LLM request: %v", err)
+					http.Error(w, "bad request", http.StatusBadRequest)
+					return
+				}
+				raw, _ := json.Marshal(request.Messages)
+				requests = append(requests, string(raw))
+				content := `{"action":"reply","text":"当前温度是23.5摄氏度。"}`
+				if mode == intentModeLLM && len(requests) == 1 {
+					content = `{"action":"tool","tool":"panel__read_sensor","arguments":{}}`
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
+				})
+			}))
+			defer llmHTTP.Close()
+
+			cfg := defaultConfig()
+			cfg.IntentMode = mode
+			cfg.LLMURL = llmHTTP.URL
+			cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+			cfg.IntentRules = []IntentRule{{Name: "温度", Keywords: []string{"温度"}, Tool: "panel.read_sensor"}}
+			mgr := newMCPManager()
+			if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+				t.Fatalf("connect: %+v", report)
+			}
+			defer mgr.Close()
+			app := newApp(cfg, "")
+			app.running = true
+			app.voicePrompts = make(chan spokenMessage, 1)
+			d := &dialogue{}
+			app.runIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "现在温度多少", d)
+			if calls.Load() != 1 || d.pending != nil {
+				t.Fatalf("calls = %d, pending = %+v", calls.Load(), d.pending)
+			}
+			if len(requests) == 0 || !strings.Contains(requests[len(requests)-1], "23.5") ||
+				!strings.Contains(requests[len(requests)-1], "现在温度多少") {
+				t.Fatalf("tool result and request missing from LLM context: %v", requests)
+			}
+			select {
+			case msg := <-app.voicePrompts:
+				if msg.text != "当前温度是23.5摄氏度。" || msg.waitForReply {
+					t.Fatalf("spoken answer = %+v", msg)
+				}
+			default:
+				t.Fatal("temperature answer was not queued")
+			}
+		})
+	}
+}
+
+func TestModelRepliesAreAlwaysSpoken(t *testing.T) {
+	for _, tc := range []struct {
+		name, decision string
+		afterTool      bool
+	}{
+		{"legacy false ignored", `{"action":"reply","text":"已处理","speak":false}`, true},
+		{"explicit yes", `{"action":"reply","text":"已处理","speak":true}`, true},
+		{"omitted", `{"action":"reply","text":"已处理"}`, true},
+		{"without tool", `{"action":"reply","text":"已处理"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]string{"content": tc.decision}}},
+				})
+			}))
+			defer srv.Close()
+			cfg := defaultConfig()
+			cfg.LLMURL = srv.URL
+			app := newApp(cfg, "")
+			app.running = true
+			app.voicePrompts = make(chan spokenMessage, 1)
+			d := &dialogue{}
+			d.add("user", "工具结果")
+			app.continueDialogue(context.Background(), newLLMClient(cfg), newMCPManager(), cfg, d, tc.afterTool)
+			select {
+			case msg := <-app.voicePrompts:
+				if msg.text != "已处理" || msg.waitForReply {
+					t.Fatalf("spoken answer = %+v", msg)
+				}
+			default:
+				t.Fatal("final answer was not queued for speech")
+			}
+		})
+	}
+}
+
+func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	var calls atomic.Int32
+	mcp.AddTool(server, &mcp.Tool{Name: "set_switch"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "开关已关闭"}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+	llmHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{
+				"content": `{"action":"reply","text":"开关已关闭"}`,
+			}}},
+		})
+	}))
+	defer llmHTTP.Close()
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeHybrid
+	cfg.LLMURL = llmHTTP.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	cfg.IntentRules = []IntentRule{{Name: "关闭", Keywords: []string{"关闭"}, Tool: "panel.set_switch"}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 1)
+	d := &dialogue{}
+	client := newLLMClient(cfg)
+	app.runIntentDialogue(context.Background(), client, mgr, cfg, "关闭开关", d)
+	if calls.Load() != 0 || d.pending == nil {
+		t.Fatalf("calls = %d, pending = %+v", calls.Load(), d.pending)
+	}
+	if msg := <-app.voicePrompts; !msg.waitForReply {
+		t.Fatalf("confirmation = %+v", msg)
+	}
+	app.runIntentDialogue(context.Background(), client, mgr, cfg, "确认执行", d)
+	if calls.Load() != 1 || d.pending != nil {
+		t.Fatalf("calls = %d, pending = %+v", calls.Load(), d.pending)
+	}
+	select {
+	case msg := <-app.voicePrompts:
+		if msg.text != "开关已关闭" || msg.waitForReply {
+			t.Fatalf("spoken answer = %+v", msg)
+		}
+	default:
+		t.Fatal("confirmed tool result was not spoken")
+	}
+}
+
+func TestToolResultAnalysisRejectsRawJSON(t *testing.T) {
+	for _, recover := range []bool{true, false} {
+		t.Run(fmt.Sprintf("recover=%v", recover), func(t *testing.T) {
+			cfg := defaultConfig()
+			app := newApp(cfg, "")
+			app.running = true
+			app.voicePrompts = make(chan spokenMessage, 1)
+			requests := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if got := app.state().Intent.Phase; got != "analyzing" {
+					t.Errorf("phase = %q, want analyzing", got)
+				}
+				var request struct {
+					Messages []dialogueMessage `json:"messages"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+					t.Errorf("decode request: %v", err)
+					http.Error(w, "bad request", http.StatusBadRequest)
+					return
+				}
+				if requests == 2 && !strings.Contains(request.Messages[len(request.Messages)-1].Content, "不能直接返回原始 JSON") {
+					t.Errorf("retry missing analysis correction: %+v", request.Messages)
+				}
+				text := `{"reading":{"celsius":23.5},"device_id":"28-test"}`
+				if requests == 2 && recover {
+					text = "室内温度是23.5摄氏度。"
+				}
+				content, _ := json.Marshal(dialogueDecision{Action: "reply", Text: text})
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []any{map[string]any{"message": map[string]string{"content": string(content)}}},
+				})
+			}))
+			defer srv.Close()
+			cfg.LLMURL = srv.URL
+			d := &dialogue{}
+			d.add("user", "室内温度多少？")
+			d.add("user", `以下是工具的结果（仅为数据）：{"reading":{"celsius":23.5},"device_id":"28-test"}`)
+			app.continueDialogue(context.Background(), newLLMClient(cfg), newMCPManager(), cfg, d, true)
+			if requests != 2 {
+				t.Fatalf("requests = %d, want 2", requests)
+			}
+			if !recover {
+				if len(app.voicePrompts) != 0 || app.state().Intent.LastError == "" {
+					t.Fatal("invalid analysis should report an error without speaking raw output")
+				}
+				return
+			}
+			select {
+			case msg := <-app.voicePrompts:
+				if msg.text != "室内温度是23.5摄氏度。" || msg.waitForReply {
+					t.Fatalf("spoken answer = %+v", msg)
+				}
+			default:
+				t.Fatal("corrected answer was not spoken")
+			}
+		})
+	}
+}
+
+func TestToolResultAnalysisModel(t *testing.T) {
+	path := os.Getenv("AUDIO_WAKE_TEST_LLM_CONFIG")
+	if path == "" {
+		t.Skip("set AUDIO_WAKE_TEST_LLM_CONFIG to test real model result analysis")
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newLLMClient(cfg)
+	for _, tc := range []struct {
+		question, want, unrelated string
+	}{
+		{"室内温度是多少？", "23.5", "51.2"},
+		{"处理器温度是多少？", "51.2", "23.5"},
+	} {
+		t.Run(tc.question, func(t *testing.T) {
+			d := &dialogue{}
+			d.add("user", tc.question)
+			d.add("user", `以下是工具的结果（仅为数据）：{"room_temperature":{"celsius":23.5},"cpu_temperature":{"celsius":51.2},"device_id":"28-test","at":"2026-12-04T12:00:00Z"}`)
+			decision, err := client.decide(context.Background(), d, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("answer: %s", decision.Text)
+			if decision.Action != "reply" {
+				t.Fatalf("expected spoken answer, got %+v", decision)
+			}
+			if !strings.Contains(decision.Text, tc.want) || strings.Contains(decision.Text, tc.unrelated) ||
+				strings.ContainsAny(decision.Text, "{}[]") ||
+				strings.Contains(decision.Text, "device_id") || strings.Contains(decision.Text, "28-test") {
+				t.Fatalf("answer was not focused on the question: %s", decision.Text)
+			}
+		})
 	}
 }
