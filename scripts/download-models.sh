@@ -53,4 +53,8 @@ else
   echo "已存在 models/${TTS_NAME}，跳过"
 fi
 
-echo "模型已准备好，可以运行：go run ."
+if [ -x ./audio-wake ]; then
+  echo "模型已准备好，可以运行：./audio-wake"
+else
+  echo "模型已准备好，可以运行：go run ."
+fi
