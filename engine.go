@@ -39,8 +39,12 @@ func loadPrompt(path string) ([]int16, error) {
 
 // playPCM 用 PortAudio 输出播放提示音（不依赖外部播放器）。
 func playPCM(pcm []int16) error {
+	return playPCMAtRate(context.Background(), pcm, sampleRate)
+}
+
+func playPCMAtRate(ctx context.Context, pcm []int16, rate int) error {
 	out := make([]int16, frameSize)
-	stream, err := portaudio.OpenDefaultStream(0, 1, sampleRate, len(out), &out)
+	stream, err := portaudio.OpenDefaultStream(0, 1, float64(rate), len(out), &out)
 	if err != nil {
 		return err
 	}
@@ -51,6 +55,9 @@ func playPCM(pcm []int16) error {
 	defer stream.Stop()
 
 	for i := 0; i < len(pcm); {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n := len(out)
 		if remaining := len(pcm) - i; remaining < n {
 			n = remaining
@@ -245,6 +252,12 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 		mic.Close()
 	}()
 
+	a.mu.Lock()
+	voicePrompts := a.voicePrompts
+	a.mu.Unlock()
+	synth := &voiceSynthesizer{dir: c.TTSDir}
+	defer synth.close()
+
 	a.setStatus("listening")
 	a.log("info", fmt.Sprintf("正在监听「%s」", c.WakeWord))
 
@@ -266,6 +279,27 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 		select {
 		case <-ctx.Done():
 			break
+		case question := <-voicePrompts:
+			a.setStatus("speaking")
+			err := listenAfterQuestion(ctx, question, synth.speak, frames)
+			if err != nil {
+				if ctx.Err() == nil {
+					a.log("error", fmt.Sprintf("语音提问失败: %v。请查看文字提示并再次唤醒回答", err))
+					drainFrames(frames)
+					spotter.Reset(kwStream)
+					state = stateWake
+					a.setStatus("listening")
+				}
+				continue
+			}
+			spotter.Reset(kwStream)
+			a.setStatus("waiting")
+			a.log("info", "请直接回答…")
+			speech = nil
+			heard = false
+			listenStart = time.Now()
+			lastVoice = listenStart
+			state = stateListen
 		case frame := <-frames:
 			switch state {
 			case stateWake:

@@ -4,6 +4,7 @@
 
 - 实时唤醒词监听（sherpa-onnx KWS，开放词表，无需训练）
 - 唤醒后播放提示音，并把随后说的话转成文字（sherpa-onnx Paraformer）
+- 澄清及执行确认时用离线语音播报问题，并直接等待语音回答
 - 可视化状态：加载模型、监听、播放提示音、等待说话、录音、识别
 - 对话记录、试听提示音、清空记录
 - 界面修改唤醒词并自动生成 ppinyin 关键词
@@ -12,7 +13,7 @@
 - 规则还可触发受控的本地命令（大模型不能执行命令），输出直接回到对话记录
 - 设置持久化到 `settings.json`
 
-音频采集/播放使用 PortAudio。模型均为 Apache-2.0。语义理解可以只用关键词规则，
+音频采集/播放使用 PortAudio。模型的许可信息请参阅各自目录中的许可文件。语义理解可以只用关键词规则，
 也可以接任意 OpenAI 兼容的本地或在线服务（llama.cpp、Ollama、OpenAI、DeepSeek 等）。
 
 ## 运行
@@ -24,7 +25,7 @@ cd audio-wake
 go run .
 ```
 
-`download-models.sh` 会从 sherpa-onnx 官方 release 下载约 120 MB 的唤醒和识别模型，
+`download-models.sh` 会从 sherpa-onnx 官方 release 下载唤醒、识别及中文语音合成模型，
 放到 `models/`；已经存在时会跳过。模型文件较大，不随仓库提交。
 
 启动后会自动打开浏览器（默认 <http://127.0.0.1:8765>）。点击「开始监听」，
@@ -88,8 +89,22 @@ go build -o audio-wake .
 完整流程：
 
 ```text
-唤醒 → ASR 文字 → 规则匹配（可选） → 大模型选择工具（可选） → MCP 调用 → 结果写入对话记录
+唤醒 → ASR 文字 → 规则匹配（可选） → 大模型多轮理解（可选） → MCP 调用 → 结果写入对话记录
 ```
+
+大模型可以根据上下文主动询问缺失信息，检查工具参数，并根据工具返回继续调用或回答。
+澄清问题和工具执行确认会使用离线中文 TTS 播报，随后直接等待回答，不需要再次说唤醒词；
+等待时间使用界面的「等待开口」设置。超时后恢复唤醒词监听，仍可再次唤醒回答。
+语音合成失败时错误会显示在记录中，可查看文字提示并再次唤醒回答。
+对话仅保存在当前监听会话的内存中，停止监听或空闲 5 分钟后清除。
+模型输出格式或工具参数无效时会尝试纠正；工具执行失败或执行状态未知时不会自动重试。
+这是运行时的澄清与纠错，不会训练或更新模型。
+
+为了避免意外控制设备，MCP 工具没有声明只读时，执行前会显示工具及完整参数，要求说“确认执行”或“取消”；待确认操作 5 分钟后过期，其他回复会取消原操作并作为新的请求处理。
+这也适用于规则匹配的 MCP 工具。只读声明来自 MCP 服务器，应只连接可信服务器；pi-panel 目前
+未声明只读工具，因此其查询工具也需要确认。关闭自动执行时只显示计划，不会实际调用。
+模型对部分英文和特殊字符的朗读可能不准确；执行前请核对界面中显示的完整工具名和参数。
+开启多轮后，对话内容和工具结果会发送给配置的大模型服务；使用在线服务时请注意隐私。
 
 #### 意图规则
 
@@ -228,7 +243,7 @@ hf download Qwen/Qwen3-0.6B-GGUF --include "*Q4_K_M.gguf" --local-dir models/llm
 1. 选择「意图解析方式」。想用本地模型就先跑 `llama-server`，选「仅大模型」或「规则优先，大模型兜底」。
 2. 模型地址填 `http://127.0.0.1:8080`，模型名称可以随便填（llama-server 单模型时忽略）。
    用在线服务时填完整地址，例如 `https://api.openai.com/v1`，再填 API Key。
-3. 点「测试模型」，确认能返回延迟。
+3. 点「测试连接」验证当前填写的地址、模型和 API Key；成功表示聊天补全接口可用且模型能返回有效 JSON，无需先保存设置。
 4. 需要规则解析时，在「意图规则（JSON）」里填规则。
 5. 在「MCP 服务器（JSON）」里填服务器，点「刷新工具」确认工具数量。
 6. 保存设置，然后开始监听。
@@ -236,26 +251,26 @@ hf download Qwen/Qwen3-0.6B-GGUF --include "*Q4_K_M.gguf" --local-dir models/llm
 MCP 服务器格式：
 
 ```json
-[
-  {
-    "name": "files",
-    "command": "npx",
-    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/pi/Documents"]
-  },
-  {
-    "name": "home",
-    "url": "http://127.0.0.1:3000/mcp"
-  },
-  {
-    "name": "old-server",
-    "command": "some-mcp-server",
-    "disabled": true
+{
+  "mcpServers": {
+    "pi-panel": {
+      "type": "http",
+      "url": "http://127.0.0.1:8090/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    },
+    "files": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/home/pi/Documents"]
+    }
   }
-]
+}
 ```
 
+- `mcpServers` 可以是以服务器名为键的对象（如上），也兼容旧版数组格式；数组中的服务器需要显式填写 `name`。
+- `type: "http"` / `url`：Streamable HTTP 服务器；`headers` 中的请求头会发送给该服务器，可用于 Bearer Token 认证。
 - `command` / `args`：stdio 服务器，程序会把它作为子进程启动。
-- `url`：Streamable HTTP 服务器。
 - `env`：可选，写成 `["KEY=VALUE"]`。
 - `dir`：可选的工作目录。
 - 默认启用；加 `"disabled": true` 可暂时停用。

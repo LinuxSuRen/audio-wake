@@ -3,6 +3,7 @@ module github.com/LinuxSuRen/audio-wake
 go 1.27
 
 require (
+	github.com/google/jsonschema-go v0.4.3
 	github.com/gordonklaus/portaudio v0.0.0-20261121085658-afc58c9e4446
 	github.com/k2-fsa/sherpa-onnx-go v1.13.8
 	github.com/modelcontextprotocol/go-sdk v1.9.0
@@ -10,7 +11,6 @@ require (
 )
 
 require (
-	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/k2-fsa/sherpa-onnx-go-linux v1.13.8 // indirect
 	github.com/k2-fsa/sherpa-onnx-go-macos v1.13.8 // indirect
 	github.com/k2-fsa/sherpa-onnx-go-windows v1.13.8 // indirect

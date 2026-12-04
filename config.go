@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -15,6 +16,7 @@ import (
 const (
 	defaultKwsDir           = "models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
 	defaultAsrDir           = "models/paraformer-zh-small"
+	defaultTTSDir           = "models/vits-melo-tts-zh_en"
 	defaultKeywordsFile     = "keywords.txt"
 	defaultPromptFile       = "assets/received.s16"
 	defaultWakeWord         = "小派"
@@ -40,15 +42,17 @@ const (
 	defaultIntentMode = intentModeOff
 )
 
-// MCPServerConfig 描述一个 MCP 服务器：stdio 用 command/args，HTTP 用 url。
+// MCPServerConfig 描述一个 MCP 服务器：stdio 用 command/args，HTTP 用 url 和可选 headers。
 type MCPServerConfig struct {
-	Name     string   `json:"name"`
-	Command  string   `json:"command,omitempty"`
-	Args     []string `json:"args,omitempty"`
-	Env      []string `json:"env,omitempty"` // KEY=VALUE
-	Dir      string   `json:"dir,omitempty"`
-	URL      string   `json:"url,omitempty"`
-	Disabled bool     `json:"disabled,omitempty"`
+	Name     string            `json:"name"`
+	Type     string            `json:"type,omitempty"`
+	Command  string            `json:"command,omitempty"`
+	Args     []string          `json:"args,omitempty"`
+	Env      []string          `json:"env,omitempty"` // KEY=VALUE
+	Dir      string            `json:"dir,omitempty"`
+	URL      string            `json:"url,omitempty"`
+	Headers  map[string]string `json:"headers,omitempty"`
+	Disabled bool              `json:"disabled,omitempty"`
 }
 
 // IntentRule 是规则解析器的一条意图规则。
@@ -71,6 +75,7 @@ type Config struct {
 	KwsDir            string  `json:"kwsDir"`
 	KeywordsFile      string  `json:"keywordsFile"`
 	AsrDir            string  `json:"asrDir"`
+	TTSDir            string  `json:"ttsDir"`
 	PromptFile        string  `json:"promptFile"`
 	WakeWord          string  `json:"wakeWord"`
 	WaitMS            int     `json:"waitMs"`
@@ -95,11 +100,71 @@ type Config struct {
 	LLMEnabled *bool `json:"llmEnabled,omitempty"`
 }
 
+// UnmarshalJSON accepts both the legacy mcpServers array and keyed server maps.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+
+	serversJSON, hasServers := fields["mcpServers"]
+	delete(fields, "mcpServers")
+
+	type configWithoutMCP Config
+	decoded := configWithoutMCP(*c)
+	otherFields, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(otherFields, &decoded); err != nil {
+		return err
+	}
+	*c = Config(decoded)
+
+	if !hasServers {
+		return nil
+	}
+	if string(serversJSON) == "null" {
+		c.MCPServers = nil
+		return nil
+	}
+
+	switch serversJSON[0] {
+	case '[':
+		return json.Unmarshal(serversJSON, &c.MCPServers)
+	case '{':
+		var servers map[string]json.RawMessage
+		if err := json.Unmarshal(serversJSON, &servers); err != nil {
+			return err
+		}
+		names := make([]string, 0, len(servers))
+		for name := range servers {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		c.MCPServers = make([]MCPServerConfig, 0, len(names))
+		for _, name := range names {
+			var server MCPServerConfig
+			if err := json.Unmarshal(servers[name], &server); err != nil {
+				return fmt.Errorf("解析 MCP 服务器 %q 失败: %w", name, err)
+			}
+			if server.Name == "" {
+				server.Name = name
+			}
+			c.MCPServers = append(c.MCPServers, server)
+		}
+		return nil
+	default:
+		return fmt.Errorf("mcpServers 需要是数组或对象")
+	}
+}
+
 func defaultConfig() Config {
 	return Config{
 		KwsDir:            defaultKwsDir,
 		KeywordsFile:      defaultKeywordsFile,
 		AsrDir:            defaultAsrDir,
+		TTSDir:            defaultTTSDir,
 		PromptFile:        defaultPromptFile,
 		WakeWord:          defaultWakeWord,
 		WaitMS:            defaultWaitMS,
@@ -146,7 +211,10 @@ func saveConfig(path string, c Config) error {
 		}
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -156,6 +224,7 @@ func (c *Config) normalize() {
 	c.KwsDir = strings.TrimSpace(c.KwsDir)
 	c.KeywordsFile = strings.TrimSpace(c.KeywordsFile)
 	c.AsrDir = strings.TrimSpace(c.AsrDir)
+	c.TTSDir = strings.TrimSpace(c.TTSDir)
 	c.PromptFile = strings.TrimSpace(c.PromptFile)
 	c.WakeWord = strings.TrimSpace(c.WakeWord)
 	c.IntentMode = strings.TrimSpace(c.IntentMode)
@@ -199,6 +268,9 @@ func (c *Config) normalize() {
 	if c.AsrDir == "" {
 		c.AsrDir = defaultAsrDir
 	}
+	if c.TTSDir == "" {
+		c.TTSDir = defaultTTSDir
+	}
 	if c.PromptFile == "" {
 		c.PromptFile = defaultPromptFile
 	}
@@ -235,6 +307,7 @@ func (c *Config) normalize() {
 	for i := range c.MCPServers {
 		s := &c.MCPServers[i]
 		s.Name = strings.TrimSpace(s.Name)
+		s.Type = strings.TrimSpace(s.Type)
 		s.Command = strings.TrimSpace(s.Command)
 		s.URL = strings.TrimSpace(s.URL)
 		s.Dir = strings.TrimSpace(s.Dir)
@@ -320,6 +393,9 @@ func (c Config) validate() error {
 		if s.Name == "" {
 			return fmt.Errorf("第 %d 个 MCP 服务器缺少 name", i+1)
 		}
+		if s.Type != "" && s.Type != "http" && s.Type != "stdio" {
+			return fmt.Errorf("MCP 服务器 %q 的 type 只支持 http 或 stdio", s.Name)
+		}
 		if seen[s.Name] {
 			return fmt.Errorf("MCP 服务器名称重复: %s", s.Name)
 		}
@@ -330,9 +406,23 @@ func (c Config) validate() error {
 		if s.URL != "" && s.Command != "" {
 			return fmt.Errorf("MCP 服务器 %q 的 command 和 url 只能填一个", s.Name)
 		}
+		if s.Type == "http" && s.URL == "" {
+			return fmt.Errorf("MCP 服务器 %q 的 type 为 http 时需要填 url", s.Name)
+		}
+		if s.Type == "stdio" && s.Command == "" {
+			return fmt.Errorf("MCP 服务器 %q 的 type 为 stdio 时需要填 command", s.Name)
+		}
 		if s.URL != "" {
 			if err := validateHTTPURL(s.URL); err != nil {
 				return fmt.Errorf("MCP 服务器 %q 的 url 无效: %w", s.Name, err)
+			}
+		}
+		if len(s.Headers) > 0 && s.URL == "" {
+			return fmt.Errorf("MCP 服务器 %q 的 headers 只能用于 HTTP 服务器", s.Name)
+		}
+		for key, value := range s.Headers {
+			if !validHTTPHeaderName(key) || strings.ContainsAny(value, "\r\n") {
+				return fmt.Errorf("MCP 服务器 %q 的 HTTP 请求头 %q 无效", s.Name, key)
 			}
 		}
 		for _, kv := range s.Env {
@@ -343,6 +433,25 @@ func (c Config) validate() error {
 		}
 	}
 	return nil
+}
+
+func validHTTPHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func validateHTTPURL(raw string) error {

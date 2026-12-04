@@ -24,6 +24,7 @@ const els = {
   keywordsThreshold: $("keywordsThreshold"),
   kwsDir: $("kwsDir"),
   asrDir: $("asrDir"),
+  ttsDir: $("ttsDir"),
   keywordsFile: $("keywordsFile"),
   promptFile: $("promptFile"),
   keywordRaw: $("keywordRaw"),
@@ -53,6 +54,7 @@ const STATUS_META = {
   loading: { label: "加载模型", title: "正在加载模型…" },
   listening: { label: "监听唤醒词", title: "正在等待「小派」" },
   prompt: { label: "播放提示音", title: "已唤醒" },
+  speaking: { label: "语音提问", title: "正在提问…" },
   waiting: { label: "等待说话", title: "请说…" },
   hearing: { label: "正在聆听", title: "我在听" },
   recognizing: { label: "识别中", title: "正在识别…" },
@@ -162,7 +164,7 @@ function renderStatus(s) {
   els.heroTitle.textContent = meta.title;
   els.heroText.textContent = s.statusTip || "";
 
-  const active = ["listening", "prompt", "waiting", "hearing", "recognizing"].includes(s.status);
+  const active = ["listening", "prompt", "speaking", "waiting", "hearing", "recognizing"].includes(s.status);
   const hot = ["waiting", "hearing"].includes(s.status);
   els.pulse.classList.toggle("active", active);
   els.pulse.classList.toggle("hot", hot);
@@ -189,6 +191,7 @@ function renderControls(s) {
   els.wakeWord.disabled = lockSettings;
   els.keywordRaw.disabled = lockSettings;
   els.keywordRawBtn.disabled = lockSettings;
+  els.ttsDir.disabled = lockSettings;
   els.promptBtn.disabled = lockSettings;
   els.intentMode.disabled = lockSettings;
   els.llmUrl.disabled = lockSettings;
@@ -215,6 +218,7 @@ function fillConfig(c) {
   els.keywordsThreshold.value = c.keywordsThreshold;
   els.kwsDir.value = c.kwsDir || "";
   els.asrDir.value = c.asrDir || "";
+  els.ttsDir.value = c.ttsDir || "";
   els.keywordsFile.value = c.keywordsFile || "";
   els.promptFile.value = c.promptFile || "";
   els.intentMode.value = c.intentMode || "off";
@@ -303,6 +307,7 @@ function collectConfig() {
     keywordsThreshold: Number(els.keywordsThreshold.value),
     kwsDir: els.kwsDir.value.trim(),
     asrDir: els.asrDir.value.trim(),
+    ttsDir: els.ttsDir.value.trim(),
     keywordsFile: els.keywordsFile.value.trim(),
     promptFile: els.promptFile.value.trim(),
     intentMode: els.intentMode.value,
@@ -320,16 +325,25 @@ function collectConfig() {
 function parseMCPServers() {
   const raw = els.mcpServers.value.trim();
   if (!raw) return [];
-  let list;
+  let value;
   try {
-    list = JSON.parse(raw);
+    value = JSON.parse(raw);
   } catch (err) {
     throw new Error(`MCP 服务器 JSON 格式错误: ${err.message}`);
   }
-  if (!Array.isArray(list)) {
-    throw new Error("MCP 服务器需要是一个 JSON 数组");
+  if (value && !Array.isArray(value) && typeof value === "object" && "mcpServers" in value) {
+    value = value.mcpServers;
   }
-  return list;
+  if (Array.isArray(value)) return value;
+  if (!value || typeof value !== "object") {
+    throw new Error("MCP 服务器需要是数组或以服务器名为键的对象");
+  }
+  return Object.entries(value).map(([name, server]) => {
+    if (!server || typeof server !== "object" || Array.isArray(server)) {
+      throw new Error(`MCP 服务器 ${name} 配置需要是一个对象`);
+    }
+    return { ...server, name: server.name || name };
+  });
 }
 
 function parseIntentRules() {
@@ -443,7 +457,12 @@ els.mcpRefreshBtn.addEventListener("click", async () => {
 els.llmTestBtn.addEventListener("click", async () => {
   els.llmTestBtn.disabled = true;
   try {
-    const data = await api("/api/llm/test");
+    const data = await api("/api/llm/test", {
+      llmUrl: els.llmUrl.value.trim(),
+      llmModel: els.llmModel.value.trim(),
+      llmApiKey: els.llmApiKey.value.trim(),
+      llmTimeoutMs: secToMs(els.llmTimeoutSec.value),
+    });
     showToast(data.message);
   } catch (err) {
     showToast(err.message, true);
