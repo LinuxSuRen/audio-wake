@@ -71,6 +71,8 @@ const LOG_META = {
   error: { icon: "!", label: "错误" },
 };
 
+const VISIBLE_LOG_COUNT = 10;
+
 let state = null;
 let configInitialized = false;
 let renderedLogId = 0;
@@ -256,6 +258,7 @@ function renderLogs(logs) {
         <p>还没有记录</p>
         <span>开始监听并说「小派」试试</span>
       </div>`;
+    resizeLogViewport();
     return;
   }
 
@@ -275,8 +278,21 @@ function renderLogs(logs) {
         </div>`;
     })
     .join("");
+  resizeLogViewport();
+}
+
+function resizeLogViewport() {
+  const items = Array.from(els.logs.querySelectorAll(".log-item")).slice(-VISIBLE_LOG_COUNT);
+  if (!items.length) {
+    els.logs.style.removeProperty("max-height");
+    return;
+  }
+  const height = items.reduce((sum, item) => sum + item.getBoundingClientRect().height, 0);
+  els.logs.style.maxHeight = `${height}px`;
   els.logs.scrollTop = els.logs.scrollHeight;
 }
+
+new ResizeObserver(resizeLogViewport).observe(els.logs);
 
 async function api(path, body) {
   const res = await fetch(path, {

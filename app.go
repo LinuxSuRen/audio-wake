@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -133,6 +134,7 @@ func (a *App) Start() error {
 		case err != nil && ctx.Err() == nil:
 			a.status = "error"
 			a.addLogLocked("error", err.Error())
+			log.Printf("监听失败: %v", err)
 		default:
 			a.status = "idle"
 			a.addLogLocked("info", "已停止监听")

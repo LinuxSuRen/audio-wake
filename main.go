@@ -26,6 +26,7 @@ func main() {
 
 	addr := flag.String("addr", "127.0.0.1:8765", "UI 监听地址")
 	noOpen := flag.Bool("no-open", false, "启动后不自动打开浏览器")
+	autoStart := flag.Bool("auto-start", true, "启动后自动开始监听")
 	cfgPath := flag.String("config", "settings.json", "设置文件路径")
 	flag.Parse()
 
@@ -60,6 +61,12 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if *autoStart {
+		if err := app.Start(); err != nil {
+			log.Printf("自动开始监听失败: %v", err)
+		}
+	}
 
 	select {
 	case <-ctx.Done():
