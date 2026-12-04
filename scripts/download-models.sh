@@ -27,16 +27,16 @@ fetch() {
   mv "$TMP_DIR/$name" "models/$name"
 }
 
-if [ ! -f "models/$KWS_NAME/tokens.txt" ]; then
-  fetch "$KWS_URL" "$KWS_NAME"
+if [ ! -f "models/${KWS_NAME}/tokens.txt" ]; then
+  fetch "$KWS_URL" "${KWS_NAME}"
 else
-  echo "已存在 models/$KWS_NAME，跳过"
+  echo "已存在 models/${KWS_NAME}，跳过"
 fi
 
 if [ ! -f "models/paraformer-zh-small/tokens.txt" ]; then
-  fetch "$ASR_URL" "$ASR_NAME"
+  fetch "$ASR_URL" "${ASR_NAME}"
   rm -rf "models/paraformer-zh-small"
-  mv "models/$ASR_NAME" "models/paraformer-zh-small"
+  mv "models/${ASR_NAME}" "models/paraformer-zh-small"
 else
   echo "已存在 models/paraformer-zh-small，跳过"
 fi
