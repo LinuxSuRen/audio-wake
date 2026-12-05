@@ -40,6 +40,8 @@ const (
 	intentModeHybrid = "hybrid"
 
 	defaultIntentMode = intentModeOff
+	ttsEngineAuto     = "auto"
+	ttsEngineOnline   = "online"
 	ttsEngineSherpa   = "sherpa"
 	ttsEngineEspeak   = "espeak-ng"
 )
@@ -79,6 +81,10 @@ type Config struct {
 	AsrDir            string  `json:"asrDir"`
 	TTSDir            string  `json:"ttsDir"`
 	TTSEngine         string  `json:"ttsEngine"`
+	TTSOnlineURL      string  `json:"ttsOnlineUrl"`
+	TTSOnlineModel    string  `json:"ttsOnlineModel"`
+	TTSOnlineVoice    string  `json:"ttsOnlineVoice"`
+	TTSOnlineAPIKey   string  `json:"ttsOnlineApiKey"`
 	PromptFile        string  `json:"promptFile"`
 	ReadyPrompt       bool    `json:"readyPrompt"`
 	WakeWord          string  `json:"wakeWord"`
@@ -233,6 +239,10 @@ func (c *Config) normalize() {
 	c.TTSDir = strings.TrimSpace(c.TTSDir)
 	c.PromptFile = strings.TrimSpace(c.PromptFile)
 	c.TTSEngine = strings.TrimSpace(c.TTSEngine)
+	c.TTSOnlineURL = strings.TrimSpace(c.TTSOnlineURL)
+	c.TTSOnlineModel = strings.TrimSpace(c.TTSOnlineModel)
+	c.TTSOnlineVoice = strings.TrimSpace(c.TTSOnlineVoice)
+	c.TTSOnlineAPIKey = strings.TrimSpace(c.TTSOnlineAPIKey)
 	if c.TTSEngine == "" {
 		c.TTSEngine = ttsEngineSherpa
 	}
@@ -332,9 +342,22 @@ func (c *Config) normalize() {
 
 func (c Config) validate() error {
 	switch c.TTSEngine {
-	case ttsEngineSherpa, ttsEngineEspeak:
+	case ttsEngineAuto, ttsEngineOnline, ttsEngineSherpa, ttsEngineEspeak:
 	default:
 		return fmt.Errorf("语音合成方式无效: %q", c.TTSEngine)
+	}
+	if c.TTSEngine == ttsEngineOnline || (c.TTSEngine == ttsEngineAuto &&
+		(c.TTSOnlineURL != "" || c.TTSOnlineModel != "" || c.TTSOnlineVoice != "" || c.TTSOnlineAPIKey != "")) {
+		if err := validateHTTPURL(c.TTSOnlineURL); err != nil {
+			return fmt.Errorf("在线语音地址无效: %w", err)
+		}
+		u, _ := url.Parse(c.TTSOnlineURL)
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("在线语音地址不能包含用户信息、查询参数或片段；密钥请填写在 API Key 字段")
+		}
+		if c.TTSOnlineModel == "" || c.TTSOnlineVoice == "" {
+			return fmt.Errorf("在线语音模型和音色不能为空")
+		}
 	}
 	if c.WaitMS < 1000 || c.WaitMS > 60000 {
 		return fmt.Errorf("等待开口时间需在 1～60 秒之间")

@@ -27,6 +27,10 @@ const els = {
   asrDir: $("asrDir"),
   ttsDir: $("ttsDir"),
   ttsEngine: $("ttsEngine"),
+  ttsOnlineUrl: $("ttsOnlineUrl"),
+  ttsOnlineModel: $("ttsOnlineModel"),
+  ttsOnlineVoice: $("ttsOnlineVoice"),
+  ttsOnlineApiKey: $("ttsOnlineApiKey"),
   keywordsFile: $("keywordsFile"),
   promptFile: $("promptFile"),
   keywordRaw: $("keywordRaw"),
@@ -199,6 +203,10 @@ function renderControls(s) {
   els.keywordRawBtn.disabled = lockSettings;
   els.ttsDir.disabled = lockSettings;
   els.ttsEngine.disabled = lockSettings;
+  els.ttsOnlineUrl.disabled = lockSettings;
+  els.ttsOnlineModel.disabled = lockSettings;
+  els.ttsOnlineVoice.disabled = lockSettings;
+  els.ttsOnlineApiKey.disabled = lockSettings;
   els.promptBtn.disabled = lockSettings;
   els.intentMode.disabled = lockSettings;
   els.llmUrl.disabled = lockSettings;
@@ -228,6 +236,10 @@ function fillConfig(c) {
   els.asrDir.value = c.asrDir || "";
   els.ttsDir.value = c.ttsDir || "";
   els.ttsEngine.value = c.ttsEngine || "sherpa";
+  els.ttsOnlineUrl.value = c.ttsOnlineUrl || "";
+  els.ttsOnlineModel.value = c.ttsOnlineModel || "";
+  els.ttsOnlineVoice.value = c.ttsOnlineVoice || "";
+  els.ttsOnlineApiKey.value = c.ttsOnlineApiKey || "";
   els.keywordsFile.value = c.keywordsFile || "";
   els.promptFile.value = c.promptFile || "";
   els.intentMode.value = c.intentMode || "off";
@@ -333,6 +345,10 @@ function collectConfig() {
     asrDir: els.asrDir.value.trim(),
     ttsDir: els.ttsDir.value.trim(),
     ttsEngine: els.ttsEngine.value,
+    ttsOnlineUrl: els.ttsOnlineUrl.value.trim(),
+    ttsOnlineModel: els.ttsOnlineModel.value.trim(),
+    ttsOnlineVoice: els.ttsOnlineVoice.value.trim(),
+    ttsOnlineApiKey: els.ttsOnlineApiKey.value.trim(),
     keywordsFile: els.keywordsFile.value.trim(),
     promptFile: els.promptFile.value.trim(),
     intentMode: els.intentMode.value,

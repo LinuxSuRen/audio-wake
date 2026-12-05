@@ -57,6 +57,9 @@ func (m *mcpManager) Connect(ctx context.Context, cfg Config) mcpReport {
 	var rep mcpReport
 
 	for i, srv := range cfg.MCPServers {
+		if ctx.Err() != nil {
+			break
+		}
 		if srv.Disabled {
 			continue
 		}
@@ -162,10 +165,35 @@ func (m *mcpManager) Call(ctx context.Context, name string, args map[string]any)
 		Arguments: args,
 	})
 	if err != nil {
+		m.invalidateSession(b.session)
 		return "", false, fmt.Errorf("调用工具 %s 失败: %w", name, err)
 	}
 	text := callResultText(res)
 	return text, res.IsError, nil
+}
+
+func (m *mcpManager) invalidateSession(session *mcp.ClientSession) {
+	m.mu.Lock()
+	for name, binding := range m.bindings {
+		if binding.session == session {
+			delete(m.bindings, name)
+		}
+	}
+	tools := m.tools[:0]
+	for _, tool := range m.tools {
+		if _, ok := m.bindings[tool.Name]; ok {
+			tools = append(tools, tool)
+		}
+	}
+	m.tools = tools
+	for i, s := range m.sessions {
+		if s == session {
+			m.sessions = append(m.sessions[:i], m.sessions[i+1:]...)
+			break
+		}
+	}
+	m.mu.Unlock()
+	_ = session.Close()
 }
 
 func (m *mcpManager) Close() {

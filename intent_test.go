@@ -7,10 +7,155 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
+	var available atomic.Bool
+	var calls atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "status", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "正常"}}}, nil, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !available.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer httpServer.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeRules
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: httpServer.URL}}
+	cfg.IntentRules = []IntentRule{
+		{Keywords: []string{"状态"}, Tool: "panel.status"},
+		{Keywords: []string{"状态"}, Command: "echo", CommandArgs: []string{"fallback"}},
+	}
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 8)
+	jobs := make(chan string, 1)
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	go app.runIntentWorker(ctx, cfg, jobs, done)
+	defer func() { cancel(); <-done }()
+
+	select {
+	case msg := <-app.voicePrompts:
+		if !strings.Contains(msg.text, "加载失败") {
+			t.Fatalf("startup message = %q", msg.text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup failure was not spoken")
+	}
+	jobs <- "其他请求"
+	for _, expected := range []string{"重新连接", "设备控制不可用"} {
+		select {
+		case msg := <-app.voicePrompts:
+			if !strings.Contains(msg.text, expected) {
+				t.Fatalf("message = %q, want %q", msg.text, expected)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing message %q", expected)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatal("tool called while server unavailable")
+	}
+	available.Store(true)
+	jobs <- "查询状态"
+	for _, expected := range []string{"重新连接", "已连接"} {
+		select {
+		case msg := <-app.voicePrompts:
+			if !strings.Contains(msg.text, expected) {
+				t.Fatalf("message = %q, want %q", msg.text, expected)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing message %q", expected)
+		}
+	}
+	deadline := time.After(5 * time.Second)
+	for calls.Load() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("original request was not executed")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if got := app.state().Intent.Tools; len(got) != 1 || got[0].Name != "panel__status" {
+		t.Fatalf("tools = %+v", got)
+	}
+}
+
+func TestIntentWorkerLocalCommandDoesNotReconnectMCP(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.Error(w, "not ready", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeRules
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: server.URL}}
+	cfg.IntentRules = []IntentRule{{Keywords: []string{"本地"}, Command: "echo", CommandArgs: []string{"ok"}}}
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 8)
+	jobs := make(chan string, 1)
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	go app.runIntentWorker(ctx, cfg, jobs, done)
+	defer func() { cancel(); <-done }()
+	select {
+	case <-app.voicePrompts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup connection did not finish")
+	}
+	initial := requests.Load()
+	jobs <- "本地"
+	deadline := time.After(5 * time.Second)
+	for app.state().Intent.LastAt == "" {
+		select {
+		case <-deadline:
+			t.Fatal("local command was not executed")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if got := requests.Load(); got != initial {
+		t.Fatalf("local command caused an MCP reconnect: requests %d -> %d", initial, got)
+	}
+	if got := app.state().Intent.LastResult; !strings.Contains(got, "ok") {
+		t.Fatalf("command result = %q", got)
+	}
+}
+
+func TestNoMCPToolsIsSpokenInRuleMode(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeRules
+	cfg.IntentRules = []IntentRule{{Keywords: []string{"开灯"}, Tool: "panel.light"}}
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 1)
+	app.runIntent(context.Background(), nil, newMCPManager(), cfg, "开灯")
+	select {
+	case msg := <-app.voicePrompts:
+		if !strings.Contains(msg.text, "设备控制不可用") {
+			t.Fatalf("message = %q", msg.text)
+		}
+	default:
+		t.Fatal("missing tools were not spoken")
+	}
+}
 
 func TestRouteWithFakeLLM(t *testing.T) {
 	var got string

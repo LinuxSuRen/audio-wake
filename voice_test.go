@@ -2,13 +2,211 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestGreetingUsesLLMAndRecentContext(t *testing.T) {
+	var messages []dialogueMessage
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Messages []dialogueMessage `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		messages = request.Messages
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"我在，请继续。"}}]}`)
+	}))
+	defer server.Close()
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeLLM
+	cfg.LLMURL = server.URL
+	app := newApp(cfg, "")
+	app.intent.LastText = "客厅温度"
+	app.intent.LastResult = "二十度"
+	app.intentLastAt = time.Now()
+	if got := app.greeting(context.Background(), cfg, false); got != "我在，请继续。" {
+		t.Fatalf("greeting = %q", got)
+	}
+	if len(messages) != 2 || !strings.Contains(messages[1].Content, "客厅温度") || !strings.Contains(messages[1].Content, "二十度") {
+		t.Fatalf("messages = %+v", messages)
+	}
+	app.intentLastAt = time.Now().Add(-dialogueIdleTimeout - time.Second)
+	app.greeting(context.Background(), cfg, false)
+	if strings.Contains(messages[1].Content, "客厅温度") {
+		t.Fatalf("expired context sent: %+v", messages)
+	}
+	app.greeting(context.Background(), cfg, true)
+	if !strings.Contains(messages[1].Content, "监听刚刚启动") {
+		t.Fatalf("ready context = %+v", messages)
+	}
+}
+
+func TestGreetingFallbackAndDisabledLLM(t *testing.T) {
+	cfg := defaultConfig()
+	app := newApp(cfg, "")
+	if got := app.greeting(context.Background(), cfg, true); got != "语音助手已就绪。" {
+		t.Fatalf("ready fallback = %q", got)
+	}
+	if got := app.greeting(context.Background(), cfg, false); got != "我在，请说。" {
+		t.Fatalf("wake fallback = %q", got)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	cfg.IntentMode = intentModeLLM
+	cfg.LLMURL = server.URL
+	if got := app.greeting(context.Background(), cfg, false); got != "我在，请说。" {
+		t.Fatalf("error fallback = %q", got)
+	}
+	if len(app.state().Logs) == 0 {
+		t.Fatal("LLM failure was not logged")
+	}
+}
+
+func TestDiscardQueuedQuestionKeepsAnswers(t *testing.T) {
+	app := newApp(defaultConfig(), "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 3)
+	app.requestSpokenAnswer(context.Background(), "正在连接")
+	app.requestSpokenReply(context.Background(), "过期的问题")
+	app.requestSpokenAnswer(context.Background(), "连接失败")
+	app.discardQueuedQuestion(context.Background())
+	for _, want := range []string{"正在连接", "连接失败"} {
+		if got := <-app.voicePrompts; got.text != want {
+			t.Fatalf("message = %q, want %q", got.text, want)
+		}
+	}
+}
+
+func TestSpeechFallbackOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		engine        string
+		onlineEnabled bool
+		onlineError   bool
+		offlineError  bool
+		wantCalls     string
+		wantEspeak    bool
+	}{
+		{"online succeeds", ttsEngineAuto, true, false, false, "online", false},
+		{"offline fallback", ttsEngineAuto, true, true, false, "online,offline", false},
+		{"both fail", ttsEngineAuto, true, true, true, "online,offline", true},
+		{"no online config", ttsEngineAuto, false, false, false, "offline", false},
+		{"explicit online fallback", ttsEngineOnline, true, true, false, "online", true},
+		{"explicit offline fallback", ttsEngineSherpa, false, false, true, "offline", true},
+		{"explicit espeak", ttsEngineEspeak, true, false, false, "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			var logs []string
+			generate := func(name string, fail bool) func(context.Context) (synthesizedAudio, error) {
+				return func(context.Context) (synthesizedAudio, error) {
+					calls = append(calls, name)
+					if fail {
+						return synthesizedAudio{}, errors.New(name + " failed")
+					}
+					return synthesizedAudio{samples: []int16{1}, rate: 24000}, nil
+				}
+			}
+			_, espeak, err := selectSpeech(context.Background(), tt.engine, tt.onlineEnabled,
+				generate("online", tt.onlineError), generate("offline", tt.offlineError),
+				func(_ string, message string) { logs = append(logs, message) })
+			if err != nil || espeak != tt.wantEspeak || strings.Join(calls, ",") != tt.wantCalls {
+				t.Fatalf("calls=%v espeak=%v err=%v", calls, espeak, err)
+			}
+			if (tt.onlineEnabled && tt.onlineError || tt.offlineError && strings.Contains(tt.wantCalls, "offline")) && len(logs) == 0 {
+				t.Fatal("fallback failure was not logged")
+			}
+		})
+	}
+}
+
+func TestSpeechFallbackStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	calls := 0
+	_, _, err := selectSpeech(ctx, ttsEngineAuto, true, func(context.Context) (synthesizedAudio, error) {
+		cancel()
+		return synthesizedAudio{}, context.Canceled
+	}, func(context.Context) (synthesizedAudio, error) {
+		calls++
+		return synthesizedAudio{}, nil
+	}, nil)
+	if !errors.Is(err, context.Canceled) || calls != 0 {
+		t.Fatalf("err = %v, offline calls = %d", err, calls)
+	}
+}
+
+func TestSpeechFallbackRetriesOnlineAfterCooldown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses a shell script")
+	}
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "espeak-ng"), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	var logs []string
+	synth := &voiceSynthesizer{
+		dir: t.TempDir(), engine: ttsEngineAuto,
+		onlineURL: server.URL, onlineModel: "model", onlineVoice: "voice",
+		log: func(_ string, message string) { logs = append(logs, message) },
+	}
+	defer synth.close()
+	for i := 0; i < 2; i++ {
+		if err := synth.speak(context.Background(), "测试"); err != nil {
+			t.Fatalf("fallback playback %d: %v", i, err)
+		}
+	}
+	if requests != 1 || len(logs) == 0 {
+		t.Fatalf("requests=%d logs=%v", requests, logs)
+	}
+	synth.onlineRetryAt = time.Now().Add(-time.Second)
+	if err := synth.speak(context.Background(), "测试"); err != nil {
+		t.Fatal(err)
+	}
+	if requests != 2 {
+		t.Fatalf("requests after cooldown = %d", requests)
+	}
+}
+
+func TestOfflineAutoTimeBudgetAndSlowModel(t *testing.T) {
+	synth := &voiceSynthesizer{engine: ttsEngineAuto}
+	calls := 0
+	generate := func(ctx context.Context) (synthesizedAudio, error) {
+		calls++
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) < 4900*time.Millisecond || time.Until(deadline) > 5*time.Second {
+			t.Errorf("offline deadline = %v, present = %v", deadline, ok)
+		}
+		return synthesizedAudio{}, context.DeadlineExceeded
+	}
+	if _, err := synth.generateOffline(context.Background(), generate); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v", err)
+	}
+	if _, err := synth.generateOffline(context.Background(), generate); err == nil || calls != 1 {
+		t.Fatalf("slow model should be skipped: calls = %d, err = %v", calls, err)
+	}
+}
 
 func TestSpokenToolConfirmationIncludesArguments(t *testing.T) {
 	tool := ToolInfo{Server: "panel", Original: "set_switch", Title: "打开或关闭电子开关"}

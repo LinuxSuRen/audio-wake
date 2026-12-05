@@ -51,17 +51,12 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan strin
 	mgr := newMCPManager()
 	defer mgr.Close()
 
-	a.log("info", "正在连接 MCP 服务器…")
-	rep := mgr.Connect(ctx, cfg)
-	tools := mgr.Tools()
-	a.setIntentTools(tools)
-	for _, warning := range rep.Warnings {
-		a.log("error", warning)
+	a.connectMCP(ctx, mgr, cfg)
+	if ctx.Err() != nil {
+		return
 	}
-	if len(tools) == 0 {
-		a.log("info", "语义理解已启用，但没有可用的 MCP 工具")
-	} else {
-		a.log("info", fmt.Sprintf("语义理解已就绪：%d 个 MCP 工具", len(tools)))
+	if hasEnabledMCPServer(cfg) && len(mgr.Tools()) == 0 {
+		a.requestSpokenAnswer(ctx, "设备控制工具加载失败，我会在需要时重新尝试连接。")
 	}
 
 	var client *llmClient
@@ -75,8 +70,46 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan strin
 			return
 		case text := <-jobs:
 			a.discardQueuedQuestion(ctx)
+			localCommand := cfg.IntentUsesRules() && firstMatchingRuleIsCommand(cfg.IntentRules, text)
+			if len(mgr.Tools()) == 0 && hasEnabledMCPServer(cfg) && !localCommand && d.pending == nil {
+				a.requestSpokenAnswer(ctx, "设备控制工具不可用，正在尝试重新连接。")
+				a.connectMCP(ctx, mgr, cfg)
+				if ctx.Err() != nil {
+					return
+				}
+				if len(mgr.Tools()) > 0 {
+					a.requestSpokenAnswer(ctx, "设备控制工具已连接，正在处理您的请求。")
+				}
+			}
 			a.runIntentDialogue(ctx, client, mgr, cfg, text, d)
 		}
+	}
+}
+
+func hasEnabledMCPServer(cfg Config) bool {
+	for _, server := range cfg.MCPServers {
+		if !server.Disabled {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) {
+	a.log("info", "正在连接 MCP 服务器…")
+	rep := mgr.Connect(ctx, cfg)
+	if ctx.Err() != nil {
+		return
+	}
+	tools := mgr.Tools()
+	a.setIntentTools(tools)
+	for _, warning := range rep.Warnings {
+		a.log("error", warning)
+	}
+	if len(tools) == 0 {
+		a.log("info", "语义理解已启用，但没有可用的 MCP 工具")
+	} else {
+		a.log("info", fmt.Sprintf("语义理解已就绪：%d 个 MCP 工具", len(tools)))
 	}
 }
 
@@ -109,7 +142,9 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 		if hadPending {
 			a.log("intent", "待确认操作已过期，不会执行")
 			if confirmationResponse(text) == 1 {
-				a.finishIntent("", "", "待确认操作已过期，请重新提出请求。", nil)
+				msg := "待确认操作已过期，请重新提出请求。"
+				a.finishIntent("", "", msg, nil)
+				a.requestSpokenAnswer(ctx, msg)
 				return
 			}
 		}
@@ -137,13 +172,14 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 			d.add("assistant", "已取消待确认的工具调用。")
 			a.log("intent", "已取消工具调用")
 			a.finishIntent("", "", "已取消工具调用", nil)
+			a.requestSpokenAnswer(ctx, "已取消工具调用。")
 			return
 		default:
 			d.add("assistant", "此前待确认的工具调用已取消，用户正在修改或重新提出请求。")
 		}
 	}
 	// A clarification or correction continues the dialogue before trying keyword rules.
-	if len(d.messages) > 0 && cfg.IntentUsesLLM() {
+	if len(d.messages) > 0 && cfg.IntentUsesLLM() && len(tools) > 0 {
 		a.setIntentSource("llm", "")
 		d.add("user", text)
 		a.continueDialogue(ctx, client, mgr, cfg, d, false)
@@ -174,10 +210,11 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 	}
 
 	if tool == "" {
-		if cfg.IntentUsesLLM() && len(tools) == 0 {
-			msg := "没有发现可用的 MCP 工具，请检查服务器连接并刷新工具。"
-			a.log("intent", "没有可用的 MCP 工具，未执行大模型工具选择")
+		if len(tools) == 0 && (cfg.IntentUsesLLM() || hasEnabledMCPServer(cfg) || matchesMCPRule(cfg.IntentRules, text)) {
+			msg := "没有发现可用的 MCP 工具，设备控制不可用，请检查服务器连接。"
+			a.log("intent", "没有可用的 MCP 工具")
 			a.finishIntent("", "", msg, nil)
+			a.requestSpokenAnswer(ctx, msg)
 			return
 		}
 		if !cfg.IntentUsesLLM() {
@@ -280,13 +317,15 @@ func (a *App) callIntentTool(ctx context.Context, mgr *mcpManager, cfg Config, t
 	if !cfg.MCPAutoRun {
 		a.log("info", "已关闭自动执行，只记录计划")
 		a.finishIntent(display, argText, "未执行（自动执行已关闭）", nil)
+		a.requestSpokenAnswer(ctx, "自动执行已关闭，操作没有执行。")
 		return
 	}
 
 	out, isErr, err := mgr.Call(ctx, tool, args)
 	if err != nil {
 		if ctx.Err() == nil {
-			a.finishIntent(display, argText, "", err)
+			a.setIntentTools(mgr.Tools())
+			a.finishIntent(display, argText, "", fmt.Errorf("工具调用失败，执行状态可能未知，请检查后再操作: %w", err))
 		}
 		return
 	}
@@ -297,6 +336,7 @@ func (a *App) callIntentTool(ctx context.Context, mgr *mcpManager, cfg Config, t
 	}
 	a.log("tool", fmt.Sprintf("%s 执行完成：%s", display, clipText(out, 400)))
 	a.finishIntent(display, argText, clipText(out, 500), nil)
+	a.requestSpokenAnswer(ctx, "工具调用完成。")
 }
 
 func (a *App) finishIntent(tool, args, result string, err error) {
@@ -312,9 +352,11 @@ func (a *App) finishIntent(tool, args, result string, err error) {
 	a.intent.LastResult = result
 	a.intent.LastError = errText
 	a.intent.LastAt = time.Now().Format("15:04:05")
+	a.intentLastAt = time.Now()
 	a.mu.Unlock()
 	if err != nil {
 		a.log("error", err.Error())
+		a.requestSpokenAnswer(context.Background(), "处理请求失败，"+clipText(err.Error(), 120))
 	}
 	a.broadcast()
 }

@@ -21,6 +21,8 @@ type LogEntry struct {
 	Text string `json:"text"`
 }
 
+const maskedTTSAPIKey = "********"
+
 // State 是前端通过 /api/state 和 SSE 拿到的完整界面状态。
 type State struct {
 	Running    bool         `json:"running"`
@@ -55,6 +57,7 @@ type App struct {
 	intentDone   chan struct{}
 	intentCancel context.CancelFunc
 	voicePrompts chan spokenMessage
+	intentLastAt time.Time
 }
 
 func newApp(cfg Config, cfgPath string) *App {
@@ -95,6 +98,7 @@ func (a *App) Start() error {
 	a.intent.Rule = ""
 	a.intent.LastError = ""
 	a.intent.Tools = []ToolInfo{}
+	a.intentLastAt = time.Time{}
 
 	var (
 		intentCtx  context.Context
@@ -109,7 +113,7 @@ func (a *App) Start() error {
 		a.intentCancel = intentCancel
 		a.intentCh = intentJobs
 		a.intentDone = intentDone
-		a.voicePrompts = make(chan spokenMessage, 1)
+		a.voicePrompts = make(chan spokenMessage, 8)
 	}
 	a.addLogLocked("info", "正在启动…")
 	a.mu.Unlock()
@@ -185,14 +189,17 @@ func (a *App) Stop() {
 
 func (a *App) UpdateConfig(c Config) error {
 	c.normalize()
-	if err := c.validate(); err != nil {
-		return err
-	}
-
 	a.mu.Lock()
 	if a.running || a.testing {
 		a.mu.Unlock()
 		return errors.New("请先停止监听后再修改设置")
+	}
+	if c.TTSOnlineAPIKey == maskedTTSAPIKey {
+		c.TTSOnlineAPIKey = a.cfg.TTSOnlineAPIKey
+	}
+	if err := c.validate(); err != nil {
+		a.mu.Unlock()
+		return err
 	}
 	err := saveConfig(a.cfgPath, c)
 	if err == nil {
@@ -353,11 +360,15 @@ func (a *App) stateLocked() State {
 	tip := statusTips[a.status]
 	intent := a.intent
 	intent.Tools = append([]ToolInfo{}, a.intent.Tools...)
+	cfg := a.cfg
+	if cfg.TTSOnlineAPIKey != "" {
+		cfg.TTSOnlineAPIKey = maskedTTSAPIKey
+	}
 	return State{
 		Running:    a.running,
 		Testing:    a.testing,
 		Status:     a.status,
-		Config:     a.cfg,
+		Config:     cfg,
 		Logs:       logs,
 		Keywords:   a.keywords,
 		KeywordRaw: a.keywordRaw,
