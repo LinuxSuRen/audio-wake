@@ -27,6 +27,36 @@ func normalizeIntentText(s string) string {
 	return b.String()
 }
 
+func matchesMCPRule(rules []IntentRule, text string) bool {
+	text = normalizeIntentText(text)
+	for _, rule := range rules {
+		if !rule.Disabled && rule.Tool != "" && ruleMatchesText(rule, text) {
+			return true
+		}
+	}
+	return false
+}
+
+func firstMatchingRuleIsCommand(rules []IntentRule, text string) bool {
+	text = normalizeIntentText(text)
+	for _, rule := range rules {
+		if !rule.Disabled && (rule.Tool != "" || rule.Command != "") && ruleMatchesText(rule, text) {
+			return rule.Command != ""
+		}
+	}
+	return false
+}
+
+func ruleMatchesText(rule IntentRule, normalizedText string) bool {
+	for _, keyword := range rule.Keywords {
+		keyword = normalizeIntentText(keyword)
+		if keyword != "" && strings.Contains(normalizedText, keyword) {
+			return true
+		}
+	}
+	return false
+}
+
 // matchIntentRules 按配置顺序匹配第一条命中的规则；工具不存在或已停用的规则会跳过。
 // 命令规则不依赖 MCP 工具，只有规则模式会走到这里，大模型不会看到或执行命令。
 func matchIntentRules(rules []IntentRule, text string, tools []ToolInfo) (ruleMatch, bool) {

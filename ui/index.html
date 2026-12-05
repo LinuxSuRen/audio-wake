@@ -119,7 +119,7 @@
             <p class="hint">数值越大越不容易被环境声触发。</p>
             <label class="switch-row">
               <input id="readyPrompt" type="checkbox">
-              监听就绪时播放提示音
+              监听就绪时播放语音提示
             </label>
           </section>
 
@@ -216,9 +216,27 @@
                 <label>
                   语音合成方式
                   <select id="ttsEngine">
+                    <option value="auto">自动（在线 → 离线 → eSpeak NG）</option>
+                    <option value="online">在线语音（失败时用 eSpeak NG）</option>
                     <option value="sherpa">离线模型（自然）</option>
                     <option value="espeak-ng">eSpeak NG（快速，需安装）</option>
                   </select>
+                </label>
+                <label>
+                  在线语音地址
+                  <input id="ttsOnlineUrl" type="url" spellcheck="false" placeholder="https://api.siliconflow.cn/v1">
+                </label>
+                <label>
+                  在线语音模型
+                  <input id="ttsOnlineModel" type="text" spellcheck="false" placeholder="FunAudioLLM/CosyVoice2-0.5B">
+                </label>
+                <label>
+                  在线语音音色
+                  <input id="ttsOnlineVoice" type="text" spellcheck="false" placeholder="FunAudioLLM/CosyVoice2-0.5B:anna">
+                </label>
+                <label>
+                  在线语音 API Key
+                  <input id="ttsOnlineApiKey" type="password" spellcheck="false" autocomplete="off">
                 </label>
                 <label>
                   唤醒模型目录
@@ -241,6 +259,7 @@
                   <input id="promptFile" type="text" spellcheck="false">
                 </label>
               </div>
+              <p class="hint">在线语音会把播报文本发送到所配置的服务，可能产生费用。自动模式未填写在线地址时从离线模型开始；离线模型过慢或不可用时使用 eSpeak NG。</p>
               <div class="raw-keywords">
                 <div class="raw-head">
                   <span>直接编辑关键词文件</span>

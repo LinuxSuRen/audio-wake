@@ -294,11 +294,15 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 	a.mu.Lock()
 	voicePrompts := a.voicePrompts
 	a.mu.Unlock()
-	synth := &voiceSynthesizer{dir: c.TTSDir, engine: c.TTSEngine}
+	synth := &voiceSynthesizer{
+		dir: c.TTSDir, engine: c.TTSEngine, onlineURL: c.TTSOnlineURL,
+		onlineModel: c.TTSOnlineModel, onlineVoice: c.TTSOnlineVoice,
+		onlineAPIKey: c.TTSOnlineAPIKey, log: a.log,
+	}
 	defer synth.close()
 
 	if err := playReadyPrompt(ctx, c.ReadyPrompt, func() error {
-		return playPCMAtRate(ctx, prompt, sampleRate)
+		return a.speakGreeting(ctx, c, true, synth, prompt)
 	}, frames); err != nil && ctx.Err() == nil {
 		if errors.Is(err, portaudio.OutputUnderflowed) {
 			a.log("error", fmt.Sprintf("就绪提示音播放时输出缓冲不足: %v", err))
@@ -327,10 +331,14 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 	maxSpeech := time.Duration(c.MaxSpeechMS) * time.Millisecond
 
 	for ctx.Err() == nil {
+		var pendingPrompts <-chan spokenMessage
+		if state == stateWake {
+			pendingPrompts = voicePrompts
+		}
 		select {
 		case <-ctx.Done():
 			break
-		case message := <-voicePrompts:
+		case message := <-pendingPrompts:
 			a.setStatus("speaking")
 			err := playSpokenMessage(ctx, message.text, synth.speak, frames)
 			if err != nil {
@@ -374,13 +382,19 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 
 			case statePrompt:
 				a.setStatus("prompt")
-				if err := handlePromptPlaybackError(a, playPCM(prompt)); err != nil {
+				if err := handlePromptPlaybackError(a, a.speakGreeting(ctx, c, false, synth, prompt)); err != nil {
 					return err
 				}
 				// 等输出缓冲里的尾音播完，再丢弃播放期间采集到的声音，
 				// 避免把自己的提示音当成用户说话。
-				time.Sleep(150 * time.Millisecond)
-				drainFrames(frames)
+				timer := time.NewTimer(150 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return nil
+				case <-timer.C:
+					drainFrames(frames)
+				}
 				a.setStatus("waiting")
 				a.log("info", "请说…")
 				speech = nil

@@ -248,6 +248,7 @@ func (a *App) recordDialogueToolResult(ctx context.Context, mgr *mcpManager, d *
 	if err != nil {
 		d.add("user", "工具调用失败，执行状态可能未知，不要自动重试："+err.Error())
 		if ctx.Err() == nil {
+			a.setIntentTools(mgr.Tools())
 			a.finishIntent(tool, string(raw), "", fmt.Errorf("工具调用失败，执行状态可能未知，请检查后再操作: %w", err))
 		}
 		return false

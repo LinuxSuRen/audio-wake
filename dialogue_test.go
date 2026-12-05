@@ -409,8 +409,16 @@ func TestToolResultAnalysisRejectsRawJSON(t *testing.T) {
 				t.Fatalf("requests = %d, want 2", requests)
 			}
 			if !recover {
-				if len(app.voicePrompts) != 0 || app.state().Intent.LastError == "" {
-					t.Fatal("invalid analysis should report an error without speaking raw output")
+				select {
+				case msg := <-app.voicePrompts:
+					if !strings.Contains(msg.text, "处理请求失败") || strings.Contains(msg.text, "device_id") {
+						t.Fatalf("spoken error = %+v", msg)
+					}
+				default:
+					t.Fatal("invalid analysis should be reported by voice")
+				}
+				if app.state().Intent.LastError == "" {
+					t.Fatal("invalid analysis should report an error")
 				}
 				return
 			}

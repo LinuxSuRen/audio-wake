@@ -107,3 +107,55 @@ func TestTTSEngineConfig(t *testing.T) {
 		t.Fatal("invalid TTS engine was accepted")
 	}
 }
+
+func TestOnlineTTSConfig(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.TTSEngine = ttsEngineAuto
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("auto without online settings: %v", err)
+	}
+
+	cfg.TTSOnlineModel = "model"
+	if err := cfg.validate(); err == nil {
+		t.Fatal("partial online settings were accepted")
+	}
+	cfg.TTSOnlineURL = "https://example.com/v1"
+	cfg.TTSOnlineVoice = "voice"
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("auto with online settings: %v", err)
+	}
+	cfg.TTSEngine = ttsEngineOnline
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("online settings: %v", err)
+	}
+	cfg.TTSOnlineURL = "https://example.com/v1?key=secret"
+	if err := cfg.validate(); err == nil {
+		t.Fatal("credentials in URL were accepted")
+	}
+}
+
+func TestOnlineTTSKeyIsMaskedAndPreserved(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.TTSOnlineAPIKey = "test-private-key"
+	app := newApp(cfg, filepath.Join(t.TempDir(), "settings.json"))
+	state := app.state()
+	if state.Config.TTSOnlineAPIKey != maskedTTSAPIKey {
+		t.Fatal("online TTS key was not masked")
+	}
+	if err := app.UpdateConfig(state.Config); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := loadConfig(app.cfgPath)
+	if err != nil || saved.TTSOnlineAPIKey != "test-private-key" {
+		t.Fatalf("key not preserved: err=%v", err)
+	}
+	state = app.state()
+	state.Config.TTSOnlineAPIKey = ""
+	if err := app.UpdateConfig(state.Config); err != nil {
+		t.Fatal(err)
+	}
+	saved, err = loadConfig(app.cfgPath)
+	if err != nil || saved.TTSOnlineAPIKey != "" {
+		t.Fatalf("key not cleared: err=%v", err)
+	}
+}
