@@ -64,6 +64,7 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan strin
 		client = newLLMClient(cfg)
 	}
 	d := &dialogue{}
+	native := &nativeDialogue{}
 	for {
 		select {
 		case <-ctx.Done():
@@ -71,7 +72,7 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan strin
 		case text := <-jobs:
 			a.discardQueuedQuestion(ctx)
 			localCommand := cfg.IntentUsesRules() && firstMatchingRuleIsCommand(cfg.IntentRules, text)
-			if len(mgr.Tools()) == 0 && hasEnabledMCPServer(cfg) && !localCommand && d.pending == nil {
+			if len(mgr.Tools()) == 0 && hasEnabledMCPServer(cfg) && !localCommand && d.pending == nil && native.pending == nil && !native.pendingForget {
 				a.requestSpokenAnswer(ctx, "设备控制工具不可用，正在尝试重新连接。")
 				a.connectMCP(ctx, mgr, cfg)
 				if ctx.Err() != nil {
@@ -81,7 +82,11 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan strin
 					a.requestSpokenAnswer(ctx, "设备控制工具已连接，正在处理您的请求。")
 				}
 			}
-			a.runIntentDialogue(ctx, client, mgr, cfg, text, d)
+			if cfg.IntentUsesLLM() {
+				a.runNativeIntentDialogue(ctx, client, mgr, cfg, text, native)
+			} else {
+				a.runIntentDialogue(ctx, client, mgr, cfg, text, d)
+			}
 		}
 	}
 }
@@ -392,12 +397,23 @@ func (a *App) TestLLMConfig(ctx context.Context, cfg Config) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.LLMTimeoutMS)*time.Millisecond)
 	defer cancel()
 	client := newLLMClient(cfg)
-	latency, err := client.Ping(ctx)
+	start := time.Now()
+	reply, err := client.nativeChat(ctx, []nativeMessage{
+		{Role: "system", Content: "只输出 <speak>连接成功</speak>，不要调用工具。"},
+		{Role: "user", Content: "测试连接"},
+	}, nil)
+	if err == nil {
+		if len(reply.ToolCalls) != 0 {
+			err = fmt.Errorf("模型测试时意外调用了工具")
+		} else {
+			_, err = parseSpokenResponse(reply.Content, false, false)
+		}
+	}
 	if err != nil {
 		a.log("error", "模型连接测试失败: "+err.Error())
 		return "", err
 	}
-	msg := fmt.Sprintf("模型连接成功：聊天补全接口可用，模型 %s 返回有效 JSON，耗时 %d ms", cfg.LLMModel, latency.Milliseconds())
+	msg := fmt.Sprintf("模型连接成功：聊天补全接口接受工具定义并返回有效 XML，模型 %s，耗时 %d ms", cfg.LLMModel, time.Since(start).Milliseconds())
 	a.log("info", msg)
 	return msg, nil
 }

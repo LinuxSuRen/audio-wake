@@ -1,0 +1,486 @@
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+
+const state = ref(null);
+const config = reactive({});
+const page = ref("front");
+const tab = ref("wake");
+const toast = ref("");
+const toastError = ref(false);
+const closed = ref(false);
+const keywordRaw = ref("");
+const wakeWord = ref("");
+const rules = ref("[]");
+const serversRaw = ref("[]");
+const servers = ref([]);
+const serversError = ref("");
+const models = ref([]);
+const modelsStatus = ref("填写地址和 API Key 后可获取模型列表，也可手动输入模型名称。");
+const memory = ref(null);
+const memoryError = ref("");
+const memoryDraft = ref("");
+const memoryDirty = ref(false);
+const history = ref([]);
+const historyMore = ref(false);
+const logsElement = ref(null);
+const wakeDirty = ref(false);
+const rawDirty = ref(false);
+const rulesDirty = ref(false);
+const serversDirty = ref(false);
+const busyAction = ref(false);
+let modelKeyEditedFor = null;
+let modelRequest = 0;
+let modelTimer;
+let toastTimer;
+let events;
+let observer;
+
+const tabs = [
+  { id: "wake", label: "唤醒与识别" },
+  { id: "semantic", label: "语义与模型" },
+  { id: "mcp", label: "MCP 工具" },
+  { id: "files", label: "语音与文件" },
+  { id: "memory", label: "个人记忆" },
+];
+const statusMeta = {
+  idle: ["未启动", "准备就绪"], loading: ["加载模型", "正在加载模型…"],
+  listening: ["监听唤醒词", "正在等待唤醒词"], prompt: ["播放提示音", "已唤醒"],
+  speaking: ["语音播报", "正在播报…"], waiting: ["等待说话", "请说…"],
+  hearing: ["正在聆听", "我在听"], recognizing: ["识别中", "正在识别…"],
+  stopping: ["正在停止", "正在停止…"], error: ["出错", "出了点问题"],
+};
+const logMeta = {
+  wake: ["✦", "唤醒"], speech: ["“", "识别"], intent: ["?", "理解"],
+  tool: ["→", "工具"], info: ["·", "状态"], error: ["!", "错误"],
+};
+const status = computed(() => statusMeta[state.value?.status] || statusMeta.idle);
+const locked = computed(() => !state.value || state.value.running || state.value.testing);
+const logs = computed(() => state.value?.logs || []);
+const tools = computed(() => state.value?.intent?.tools || []);
+
+function notify(message, error = false) {
+  clearTimeout(toastTimer);
+  toast.value = message;
+  toastError.value = error;
+  toastTimer = setTimeout(() => { toast.value = ""; }, 3200);
+}
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? undefined : {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+  return data;
+}
+
+function fillConfig(c) {
+  Object.assign(config, c, {
+    waitSec: c.waitMs / 1000, silenceSec: c.silenceMs / 1000,
+    maxSpeechSec: c.maxSpeechMs / 1000, llmTimeoutSec: c.llmTimeoutMs / 1000,
+  });
+  if (!wakeDirty.value) wakeWord.value = c.wakeWord || "";
+  rules.value = JSON.stringify(c.intentRules || [], null, 2);
+  serversRaw.value = JSON.stringify(c.mcpServers || [], null, 2);
+  modelKeyEditedFor = null;
+  parseServers();
+}
+
+function applyState(next) {
+  const first = !state.value;
+  state.value = next;
+  document.body.classList.toggle("running", Boolean(next.running));
+  if (first) fillConfig(next.config);
+  if (!wakeDirty.value) wakeWord.value = next.config.wakeWord || "";
+  if (!rawDirty.value) keywordRaw.value = next.keywordRaw || "";
+  if (!rulesDirty.value) rules.value = JSON.stringify(next.config.intentRules || [], null, 2);
+  if (!serversDirty.value) {
+    serversRaw.value = JSON.stringify(next.config.mcpServers || [], null, 2);
+    parseServers();
+  }
+}
+
+function parseServers() {
+  try {
+    let value = JSON.parse(serversRaw.value || "[]");
+    if (value && !Array.isArray(value) && typeof value === "object" && "mcpServers" in value) value = value.mcpServers;
+    if (value && !Array.isArray(value) && typeof value === "object") {
+      value = Object.entries(value).map(([name, server]) => {
+        if (!server || typeof server !== "object" || Array.isArray(server)) throw new Error(`服务器 ${name} 需要是对象`);
+        return { ...server, name: server.name || name };
+      });
+    }
+    if (!Array.isArray(value) || value.some((s) => !s || typeof s !== "object" || Array.isArray(s) ||
+      (s.args !== undefined && (!Array.isArray(s.args) || s.args.some((arg) => typeof arg !== "string"))))) {
+      throw new Error("服务器需要是对象数组，参数需要是字符串数组");
+    }
+    servers.value = value;
+    serversError.value = "";
+    return value;
+  } catch (err) {
+    serversError.value = `MCP 服务器 JSON 错误：${err.message}`;
+    servers.value = [];
+    return null;
+  }
+}
+
+function syncServers() {
+  serversRaw.value = JSON.stringify(servers.value, null, 2);
+  serversDirty.value = true;
+}
+
+function changeRawServers() {
+  serversDirty.value = true;
+  parseServers();
+}
+
+function addServer() {
+  if (!parseServers()) return notify(serversError.value, true);
+  servers.value.push({ name: "", command: "" });
+  syncServers();
+}
+
+function changeArgs(server, value) {
+  server.args = value === "" ? [] : value.split("\n");
+  syncServers();
+}
+
+async function action(path, success, body = {}) {
+  busyAction.value = true;
+  try {
+    const data = await api(path, body);
+    notify(typeof success === "function" ? success(data) : success);
+    return data;
+  } catch (err) {
+    notify(err.message, true);
+    return null;
+  } finally {
+    busyAction.value = false;
+  }
+}
+
+async function save() {
+  try {
+    if (!state.value) throw new Error("界面还没准备好");
+    const intentRules = JSON.parse(rules.value || "[]");
+    if (!Array.isArray(intentRules)) throw new Error("意图规则需要是 JSON 数组");
+    const mcpServers = parseServers();
+    if (!mcpServers) throw new Error(serversError.value);
+    const cfg = {
+      ...state.value.config, ...config, intentRules, mcpServers,
+      waitMs: Math.round(Number(config.waitSec) * 1000),
+      silenceMs: Math.round(Number(config.silenceSec) * 1000),
+      maxSpeechMs: Math.round(Number(config.maxSpeechSec) * 1000),
+      llmTimeoutMs: Math.round(Number(config.llmTimeoutSec) * 1000),
+      voiceThreshold: Number(config.voiceThreshold), keywordsThreshold: Number(config.keywordsThreshold),
+      llmMaxTools: Number(config.llmMaxTools),
+    };
+    const data = await action("/api/settings", "设置已保存", cfg);
+    if (data) {
+      rulesDirty.value = false;
+      serversDirty.value = false;
+      fillConfig(data.config);
+    }
+  } catch (err) {
+    notify(err.message, true);
+  }
+}
+
+async function saveKeyword() {
+  if (!wakeWord.value.trim()) return notify("请先输入唤醒词", true);
+  const data = await action("/api/keywords", (d) => `已生成关键词：${d.line}`, { word: wakeWord.value.trim() });
+  if (data) {
+    wakeDirty.value = false;
+    rawDirty.value = false;
+  }
+}
+
+async function saveRawKeyword() {
+  if (!keywordRaw.value.trim()) return notify("关键词内容不能为空", true);
+  const data = await action("/api/keywords/raw", (d) => `关键词已保存：${d.line}`, { content: keywordRaw.value.trim() });
+  if (data) {
+    wakeDirty.value = false;
+    rawDirty.value = false;
+  }
+}
+
+function modelInput(key) {
+  if (key === "key") modelKeyEditedFor = (config.llmUrl || "").trim();
+  modelRequest++;
+  clearTimeout(modelTimer);
+  models.value = [];
+  modelsStatus.value = "地址或密钥已修改，填写完成后将尝试获取模型列表。";
+}
+
+function modelChanged(key) {
+  clearTimeout(modelTimer);
+  if (key === "url" && (config.llmApiKey || "").trim() && modelKeyEditedFor !== (config.llmUrl || "").trim()) {
+    modelsStatus.value = "地址已修改；请确认密钥后点击「获取模型列表」，或重新输入密钥。";
+    return;
+  }
+  modelTimer = setTimeout(loadModels, 400);
+}
+
+async function loadModels() {
+  clearTimeout(modelTimer);
+  const request = ++modelRequest;
+  if (!config.llmUrl?.trim() || locked.value) return;
+  modelsStatus.value = "正在获取模型列表…";
+  try {
+    const data = await api("/api/llm/models", {
+      llmUrl: config.llmUrl.trim(), llmApiKey: (config.llmApiKey || "").trim(),
+      llmTimeoutMs: Math.round(Number(config.llmTimeoutSec) * 1000),
+    });
+    if (request !== modelRequest) return;
+    models.value = data.models;
+    modelsStatus.value = data.models.length ? `已获取 ${data.models.length} 个模型，可选择或手动输入。` : "服务未返回模型，可手动输入模型名称。";
+  } catch (err) {
+    if (request !== modelRequest) return;
+    models.value = [];
+    modelsStatus.value = `获取模型列表失败：${err.message}。可手动输入模型名称。`;
+  }
+}
+
+async function testModel() {
+  await action("/api/llm/test", (d) => d.message, {
+    llmUrl: (config.llmUrl || "").trim(), llmModel: (config.llmModel || "").trim(),
+    llmApiKey: (config.llmApiKey || "").trim(), llmTimeoutMs: Math.round(Number(config.llmTimeoutSec) * 1000),
+  });
+}
+
+async function loadMemory() {
+  if (memoryDirty.value) return;
+  try {
+    memory.value = await api("/api/memory");
+    memoryDraft.value = memory.value.memory;
+    const page = await api("/api/memory/history");
+    history.value = page.items || [];
+    historyMore.value = page.more;
+    memoryError.value = "";
+  } catch (err) {
+    memoryError.value = err.message;
+  }
+}
+
+async function loadMoreHistory() {
+  try {
+    const before = history.value[history.value.length - 1]?.id;
+    if (!before) return;
+    const page = await api(`/api/memory/history?before=${before}`);
+    history.value.push(...(page.items || []));
+    historyMore.value = page.more;
+  } catch (err) {
+    memoryError.value = err.message;
+  }
+}
+
+async function editMemory(deleteId = 0) {
+  if (!memory.value) return;
+  if (deleteId && !confirm("删除这条历史？相关信息可能仍在其他历史或长期记忆中。")) return;
+  const body = { version: memory.value.version };
+  if (deleteId) body.deleteId = deleteId;
+  else body.memory = memoryDraft.value;
+  const data = await action("/api/memory/edit", deleteId ? "历史记录已删除，请检查其他相关内容" : "长期记忆已保存", body);
+  if (data) {
+    memoryDirty.value = false;
+    await loadMemory();
+  }
+}
+
+async function clearMemory(clearMemoryFile, clearHistory) {
+  const subject = clearMemoryFile && clearHistory ? "长期记忆和全部历史" : clearMemoryFile ? "长期记忆" : "全部历史";
+  if (!confirm(`确定要清除${subject}吗？此操作无法撤销。`)) return;
+  const result = await action("/api/memory/clear", `${subject}已清除`, { memory: clearMemoryFile, history: clearHistory });
+  if (result) {
+    memoryDirty.value = false;
+    await loadMemory();
+  }
+}
+
+function selectTab(id) {
+  tab.value = id;
+  if (id === "memory") loadMemory();
+}
+
+function showPage(next) {
+  page.value = next;
+  nextTick(() => document.getElementById(next === "front" ? "settings-button" : "back-button")?.focus());
+  window.scrollTo(0, 0);
+}
+
+function tabKey(event, index) {
+  let next;
+  if (event.key === "ArrowRight") next = (index + 1) % tabs.length;
+  else if (event.key === "ArrowLeft") next = (index - 1 + tabs.length) % tabs.length;
+  else if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = tabs.length - 1;
+  else return;
+  event.preventDefault();
+  selectTab(tabs[next].id);
+  nextTick(() => document.getElementById(`tab-${tabs[next].id}`)?.focus());
+}
+
+function resizeLogs() {
+  const element = logsElement.value;
+  if (!element || page.value !== "front") return;
+  const items = Array.from(element.querySelectorAll(".log-item")).slice(-10);
+  element.style.maxHeight = items.length ? `${items.reduce((sum, item) => sum + item.getBoundingClientRect().height, 0)}px` : "";
+  element.scrollTop = element.scrollHeight;
+}
+
+watch(logs, () => nextTick(resizeLogs));
+watch(page, () => nextTick(resizeLogs));
+
+onMounted(async () => {
+  try {
+    applyState(await api("/api/state"));
+  } catch (err) {
+    notify(`无法连接后端：${err.message}`, true);
+  }
+  events = new EventSource("/api/events");
+  events.onmessage = (event) => {
+    try {
+      const msg = JSON.parse(event.data);
+      if (msg.type === "state" && msg.state) applyState(msg.state);
+    } catch (err) {
+      notify(`状态更新格式错误：${err.message}`, true);
+    }
+  };
+  if (logsElement.value) {
+    observer = new ResizeObserver(resizeLogs);
+    observer.observe(logsElement.value);
+  }
+});
+onBeforeUnmount(() => {
+  events?.close();
+  observer?.disconnect();
+  clearTimeout(toastTimer);
+  clearTimeout(modelTimer);
+});
+</script>
+
+<template>
+  <div v-if="closed" class="closed-message">小派已退出，可以关闭这个页面了。</div>
+  <div v-else class="app">
+    <header class="topbar">
+      <div class="brand"><div class="logo">派</div><div><h1>小派</h1><p>离线语音助手</p></div></div>
+      <div class="top-actions">
+        <div :class="['status', state?.status || 'idle']"><span class="dot"></span><span>{{ state?.testing && state?.status === 'idle' ? '试听中' : status[0] }}</span></div>
+        <button class="primary" :class="{ stop: state?.running }" :disabled="!state || busyAction || state?.testing || state?.status === 'stopping'" @click="action(state?.running ? '/api/stop' : '/api/start', state?.running ? '已停止监听' : '正在启动…')">{{ state?.running ? '停止监听' : state?.status === 'error' ? '重新开始' : '开始监听' }}</button>
+        <button v-if="page === 'front'" id="settings-button" class="ghost icon-btn" aria-label="打开设置" title="打开设置" @click="showPage('settings')">⚙</button>
+      </div>
+    </header>
+
+    <main v-show="page === 'front'">
+      <section class="hero card">
+        <div class="pulse" :class="{ active: ['listening','prompt','speaking','waiting','hearing','recognizing'].includes(state?.status), hot: ['waiting','hearing'].includes(state?.status) }">
+          <span class="wave w1"></span><span class="wave w2"></span><span class="wave w3"></span>
+          <div class="mic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"></path></svg></div>
+        </div>
+        <div class="hero-copy"><div class="eyebrow">唤醒词</div><h2>{{ status[1] }}</h2><p>{{ state?.statusTip || '点击「开始监听」，说唤醒词。' }}</p></div>
+        <div class="hero-actions"><button class="ghost" :disabled="locked || busyAction" @click="action('/api/prompt', '提示音已播放')">试听提示音</button><button class="ghost" @click="action('/api/logs/clear', '显示记录已清空')">清空记录</button></div>
+      </section>
+      <section class="card logs-card">
+        <div class="card-head"><div><h2>对话记录</h2><p class="sub">最近 10 条；向上滚动查看历史。清空仅影响显示。</p></div><span class="badge">{{ logs.length }}</span></div>
+        <div ref="logsElement" class="logs">
+          <div v-if="!logs.length" class="empty"><div class="empty-icon">···</div><p>还没有记录</p><span>开始监听并说「小派」试试</span></div>
+          <div v-for="log in logs" :key="log.id" class="log-item" :class="log.kind">
+            <div class="log-icon">{{ (logMeta[log.kind] || logMeta.info)[0] }}</div>
+            <div class="log-body"><div class="log-meta"><span class="log-kind">{{ (logMeta[log.kind] || logMeta.info)[1] }}</span><span>{{ log.time }}</span></div><div class="log-text">{{ log.text }}</div></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <main v-show="page === 'settings'">
+      <div class="settings-header"><div><button id="back-button" class="ghost" @click="showPage('front')">← 返回前台</button><h2>设置</h2><p class="sub">配置语音、模型和工具。保存前请先停止监听。</p></div><button class="secondary" :disabled="locked || busyAction" @click="save">保存全部设置</button></div>
+      <div class="settings-nav" role="tablist" aria-label="设置分类">
+        <button v-for="(item, index) in tabs" :id="`tab-${item.id}`" :key="item.id" role="tab" :aria-selected="tab === item.id" :aria-controls="`panel-${item.id}`" :tabindex="tab === item.id ? 0 : -1" @click="selectTab(item.id)" @keydown="tabKey($event, index)">{{ item.label }}</button>
+      </div>
+      <div class="settings-layout">
+        <div v-show="tab === 'wake'" id="panel-wake" class="side" role="tabpanel" aria-labelledby="tab-wake" tabindex="0">
+          <section class="card"><div class="card-head"><div><h2>唤醒词</h2><p class="sub">中文，2～4 个字效果最好</p></div></div>
+            <div class="inline-field"><input v-model="wakeWord" :disabled="locked" maxlength="12" placeholder="小派" @input="wakeDirty = true"><button class="secondary" :disabled="locked || busyAction" @click="saveKeyword">生成并保存</button></div>
+            <div class="keyword-line"><span>关键词</span><code>{{ state?.keywords || '—' }}</code></div><p class="hint">修改后需要重新开始监听才会生效。</p>
+          </section>
+          <section class="card"><div class="card-head"><div><h2>识别设置</h2><p class="sub">调整等待、录音和灵敏度</p></div></div>
+            <fieldset class="settings-grid" :disabled="locked">
+              <label>等待开口<span class="input-unit"><input v-model.number="config.waitSec" type="number" step="0.5" min="1" max="60"><em>秒</em></span></label>
+              <label>静音结束<span class="input-unit"><input v-model.number="config.silenceSec" type="number" step="0.1" min="0.2" max="10"><em>秒</em></span></label>
+              <label>最长说话<span class="input-unit"><input v-model.number="config.maxSpeechSec" type="number" step="1" min="1" max="120"><em>秒</em></span></label>
+              <label>人声阈值<input v-model.number="config.voiceThreshold" type="number" step="0.001" min="0.001" max="1"></label>
+              <label>唤醒阈值<input v-model.number="config.keywordsThreshold" type="number" step="0.01" min="0.01" max="1"></label>
+            </fieldset>
+            <p class="hint">数值越大越不容易被环境声触发。</p><label class="switch-row"><input v-model="config.readyPrompt" :disabled="locked" type="checkbox">监听就绪时播放语音提示</label>
+          </section>
+        </div>
+
+        <div v-show="tab === 'semantic'" id="panel-semantic" class="side" role="tabpanel" aria-labelledby="tab-semantic" tabindex="0">
+          <section class="card"><div class="card-head"><div><h2>语义理解与大模型</h2><p class="sub">选择意图解析方式并配置模型服务</p></div></div>
+            <fieldset class="semantic-grid" :disabled="locked">
+              <label class="wide">意图解析方式<select v-model="config.intentMode"><option value="hybrid">规则优先，大模型兜底</option><option value="rules">仅规则（快速、离线）</option><option value="llm">仅大模型</option><option value="off">关闭</option></select></label>
+              <label>模型地址<input v-model="config.llmUrl" spellcheck="false" placeholder="http://127.0.0.1:8080" @input="modelInput('url')" @change="modelChanged('url')"></label>
+              <label>模型名称<input v-model="config.llmModel" list="models" spellcheck="false" placeholder="选择或输入模型名称"><datalist id="models"><option v-for="model in models" :key="model" :value="model"></option></datalist></label>
+              <label>API Key（在线服务）<input v-model="config.llmApiKey" type="password" autocomplete="off" placeholder="本地服务留空" @input="modelInput('key')" @change="modelChanged('key')"></label>
+              <label>超时<span class="input-unit"><input v-model.number="config.llmTimeoutSec" type="number" min="1" max="120"><em>秒</em></span></label>
+              <label>最多工具<input v-model.number="config.llmMaxTools" type="number" min="1" max="64"></label>
+            </fieldset>
+            <div class="semantic-actions"><button class="ghost" :disabled="locked" @click="loadModels">获取模型列表</button><button class="ghost" :disabled="locked || busyAction" @click="testModel">测试连接</button></div><p class="hint" role="status">{{ modelsStatus }}</p>
+            <div class="raw-keywords"><div class="raw-head">意图规则（JSON）</div><textarea v-model="rules" :disabled="locked" rows="8" spellcheck="false" @input="rulesDirty = true"></textarea><p class="hint">规则按顺序匹配关键词；args 支持 {text}、{rest}、{keyword}。本地命令只能由规则触发。</p></div>
+          </section>
+        </div>
+
+        <div v-show="tab === 'mcp'" id="panel-mcp" class="side" role="tabpanel" aria-labelledby="tab-mcp" tabindex="0">
+          <section class="card"><div class="card-head"><div><h2>MCP 工具</h2><p class="sub">配置服务器并查看发现的工具</p></div><span class="badge">{{ tools.length }} 工具</span></div>
+            <label class="switch-row"><input v-model="config.mcpAutoRun" :disabled="locked" type="checkbox">识别后自动执行工具/命令</label>
+            <div class="raw-keywords"><div class="raw-head"><span>服务器</span><button class="secondary small" :disabled="locked || busyAction" @click="action('/api/mcp/refresh', d => d.message)">刷新工具</button></div>
+              <fieldset :disabled="locked">
+                <p v-if="serversError" class="hint">{{ serversError }}</p>
+                <div v-for="(server, index) in servers" :key="index" class="mcp-server"><div class="semantic-grid">
+                  <label>名称<input v-model="server.name" placeholder="例如 files" @input="syncServers"></label>
+                  <label>HTTP 地址<input v-model="server.url" placeholder="https://..." @input="syncServers"></label>
+                  <label>stdio 命令<input v-model="server.command" placeholder="例如 npx" @input="syncServers"></label>
+                  <label>stdio 参数（每行一个）<textarea :value="(server.args || []).join('\n')" rows="2" @input="changeArgs(server, $event.target.value)"></textarea></label>
+                </div><div class="mcp-server-actions"><label class="switch-row"><input :checked="!server.disabled" type="checkbox" @change="server.disabled = !$event.target.checked; syncServers()">启用</label><button class="ghost" @click="servers.splice(index, 1); syncServers()">移除</button></div></div>
+                <button class="ghost" @click="addServer">＋ 添加服务器</button>
+              </fieldset>
+              <p class="hint">stdio 填命令和参数，HTTP 填地址；高级选项可在 JSON 中编辑。刷新工具使用已保存的配置。</p>
+              <details class="mcp-raw"><summary>高级：编辑服务器 JSON <span class="chev">›</span></summary><textarea v-model="serversRaw" :disabled="locked" rows="6" spellcheck="false" @change="changeRawServers" @input="serversDirty = true"></textarea><p class="hint">可使用 env、dir 和 headers 等选项。</p></details>
+            </div>
+            <div class="intent-status"><div class="intent-head"><span>{{ state?.intent?.lastError ? '上次出错' : state?.intent?.busy ? '正在处理…' : '待命' }}</span><span>{{ state?.intent?.lastAt }}</span></div><div class="intent-detail">{{ state?.intent?.lastError || [state?.intent?.lastTool, state?.intent?.lastArgs, state?.intent?.lastResult].filter(Boolean).join(' ') || '工具状态将在此显示。' }}</div></div>
+            <div class="intent-tools"><div v-for="tool in tools" :key="tool.name" class="tool-item"><code>{{ tool.name }}</code><span>{{ tool.description }}</span></div></div>
+          </section>
+        </div>
+
+        <div v-show="tab === 'files'" id="panel-files" class="side" role="tabpanel" aria-labelledby="tab-files" tabindex="0">
+          <section class="card"><div class="card-head"><div><h2>语音与文件</h2></div></div>
+            <fieldset class="advanced-grid" :disabled="locked">
+              <label>语音合成方式<select v-model="config.ttsEngine"><option value="auto">自动（在线 → 离线 → eSpeak NG）</option><option value="online">在线语音（失败时用 eSpeak NG）</option><option value="sherpa">离线模型（自然）</option><option value="espeak-ng">eSpeak NG（快速，需安装）</option></select></label>
+              <label>在线语音地址<input v-model="config.ttsOnlineUrl" type="url" spellcheck="false"></label><label>在线语音模型<input v-model="config.ttsOnlineModel" spellcheck="false"></label><label>在线语音音色<input v-model="config.ttsOnlineVoice" spellcheck="false"></label><label>在线语音 API Key<input v-model="config.ttsOnlineApiKey" type="password" autocomplete="off"></label>
+              <label>唤醒模型目录<input v-model="config.kwsDir" spellcheck="false"></label><label>识别模型目录<input v-model="config.asrDir" spellcheck="false"></label><label>语音合成模型目录<input v-model="config.ttsDir" spellcheck="false"></label><label>关键词文件<input v-model="config.keywordsFile" spellcheck="false"></label><label>提示音文件<input v-model="config.promptFile" spellcheck="false"></label>
+            </fieldset>
+            <p class="hint">在线语音会把播报文本发送到所配置的服务，可能产生费用。</p>
+            <div class="raw-keywords"><div class="raw-head"><span>直接编辑关键词文件</span><button class="secondary small" :disabled="locked || busyAction" @click="saveRawKeyword">保存关键词</button></div><textarea v-model="keywordRaw" :disabled="locked" rows="2" spellcheck="false" @input="rawDirty = true"></textarea><p class="hint">每行末尾保留 @唤醒词。</p></div>
+          </section>
+        </div>
+
+        <div v-show="tab === 'memory'" id="panel-memory" class="side" role="tabpanel" aria-labelledby="tab-memory" tabindex="0">
+          <section class="card"><div class="card-head"><div><h2>个人记忆</h2><p class="sub">默认关闭；只在大模型模式下使用。</p></div></div>
+            <label class="switch-row"><input v-model="config.memoryEnabled" :disabled="locked" type="checkbox">启用长期记忆和历史检索</label>
+            <p class="hint">启用后对话会保存在本机；使用在线模型时，相关记忆和历史会发送到该服务。关闭不会删除已有数据。任务仅记录，不会主动定时提醒。</p>
+            <p v-if="memoryError" class="hint">{{ memoryError }}</p>
+            <template v-if="memory"><div class="raw-keywords"><div class="raw-head"><span>长期记忆（第 {{ memory.turn }} 轮）</span><button class="ghost" @click="memoryDirty = false; loadMemory()">放弃草稿并刷新</button></div><textarea v-model="memoryDraft" :disabled="locked" rows="10" spellcheck="false" @input="memoryDirty = true"></textarea><p class="hint">保留四节及各项限制；单独删除一条历史不会自动删除相关记忆。</p><button class="secondary small" :disabled="locked || busyAction || !memoryDirty" @click="editMemory()">保存记忆</button></div>
+              <div class="raw-keywords"><div class="raw-head">历史对话</div><div v-for="turn in history" :key="turn.id" class="memory-turn"><b>你：</b>{{ turn.user }}<br><b>小派：</b>{{ turn.assistant }}<br><button class="ghost" :disabled="locked || busyAction || memoryDirty" @click="editMemory(turn.id)">删除此条</button></div><p v-if="!history.length" class="hint">暂无历史</p><button v-if="historyMore" class="ghost" @click="loadMoreHistory">加载更早的记录</button></div>
+            </template>
+            <div class="semantic-actions"><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(true, false)">清空长期记忆</button><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(false, true)">清空历史</button><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(true, true)">全部清空</button></div>
+            <p class="hint">前台“清空记录”只清空显示；这里的清除不影响外部备份和已发送给服务商的数据。</p>
+          </section>
+        </div>
+      </div>
+    </main>
+    <footer><span>本地优先 · sherpa-onnx + PortAudio + MCP</span><button class="text-btn" :disabled="state?.status === 'stopping'" @click="async () => { if (confirm('确定要退出小派吗？正在监听也会停止。')) { if (await action('/api/quit', '已退出')) closed = true; } }">退出应用</button></footer>
+  </div>
+  <div :class="['toast', { show: toast, error: toastError }]">{{ toast }}</div>
+</template>

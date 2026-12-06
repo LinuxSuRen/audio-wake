@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-//go:embed ui
+//go:embed ui/dist
 var uiFiles embed.FS
 
 func main() {
@@ -36,7 +36,7 @@ func main() {
 	}
 	app := newApp(cfg, *cfgPath)
 
-	ui, err := fs.Sub(uiFiles, "ui")
+	ui, err := fs.Sub(uiFiles, "ui/dist")
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -1,12 +1,15 @@
 # Build output
 /audio-wake
 /dist/
+/frontend/node_modules/
+/ui/dist/
 *.exe
 *.test
 *.out
 
 # Local runtime settings (may contain API keys and machine-specific paths)
 /settings.json
+.audio-wake-memory/
 
 # Downloaded speech models (large, not part of the source repository)
 /models/

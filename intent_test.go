@@ -509,7 +509,7 @@ func TestHandleLLMTestUsesSubmittedSettings(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`)
+		io.WriteString(w, `{"choices":[{"message":{"content":"<speak>连接成功</speak>"}}]}`)
 	}))
 	defer srv.Close()
 
@@ -527,8 +527,55 @@ func TestHandleLLMTestUsesSubmittedSettings(t *testing.T) {
 	if auth != "Bearer draft-key" {
 		t.Fatalf("Authorization = %q", auth)
 	}
-	if !strings.Contains(recorder.Body.String(), "聊天补全接口可用") {
+	if !strings.Contains(recorder.Body.String(), "接受工具定义并返回有效 XML") {
 		t.Fatalf("response = %s", recorder.Body.String())
+	}
+}
+
+func TestHandleLLMModels(t *testing.T) {
+	var path, auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth = r.URL.Path, r.Header.Get("Authorization")
+		io.WriteString(w, `{"data":[{"id":"z"},{"id":"a"},{"id":"z"}]}`)
+	}))
+	defer srv.Close()
+
+	app := newApp(defaultConfig(), "")
+	for _, suffix := range []string{"", "/v1", "/v1/chat/completions/"} {
+		body := `{"llmUrl":"` + srv.URL + suffix + `","llmApiKey":"draft-key","llmTimeoutMs":2000}`
+		recorder := httptest.NewRecorder()
+		app.handleLLMModels(recorder, httptest.NewRequest(http.MethodPost, "/api/llm/models", strings.NewReader(body)))
+		if recorder.Code != http.StatusOK || recorder.Body.String() != "{\"models\":[\"a\",\"z\"]}\n" {
+			t.Fatalf("suffix %q: status = %d, body = %s", suffix, recorder.Code, recorder.Body.String())
+		}
+		if path != "/v1/models" || auth != "Bearer draft-key" {
+			t.Fatalf("path = %q, auth = %q", path, auth)
+		}
+	}
+}
+
+func TestHandleLLMModelsErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad/v1/models":
+			io.WriteString(w, `{"other":[]}`)
+		default:
+			http.Error(w, "unsupported", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	app := newApp(defaultConfig(), "")
+	for _, body := range []string{
+		`{"llmUrl":"not-a-url","llmTimeoutMs":2000}`,
+		`{"llmUrl":"` + srv.URL + `","llmTimeoutMs":0}`,
+		`{"llmUrl":"` + srv.URL + `","llmTimeoutMs":2000}`,
+		`{"llmUrl":"` + srv.URL + `/bad","llmTimeoutMs":2000}`,
+	} {
+		recorder := httptest.NewRecorder()
+		app.handleLLMModels(recorder, httptest.NewRequest(http.MethodPost, "/api/llm/models", strings.NewReader(body)))
+		if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), `"error"`) {
+			t.Fatalf("body %s: status = %d, response = %s", body, recorder.Code, recorder.Body.String())
+		}
 	}
 }
 

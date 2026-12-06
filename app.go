@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,6 +59,7 @@ type App struct {
 	intentCancel context.CancelFunc
 	voicePrompts chan spokenMessage
 	intentLastAt time.Time
+	memory       *memoryStore
 }
 
 func newApp(cfg Config, cfgPath string) *App {
@@ -70,6 +72,7 @@ func newApp(cfg Config, cfgPath string) *App {
 		keywords:   readKeywordLine(cfg.KeywordsFile),
 		keywordRaw: readKeywordFile(cfg.KeywordsFile),
 		intent:     IntentStatus{Tools: []ToolInfo{}},
+		memory:     newMemoryStore(cfgPath),
 	}
 }
 
@@ -438,6 +441,11 @@ func (a *App) routes(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/keywords/raw", a.handleRawKeywords)
 	mux.HandleFunc("/api/prompt", a.handlePrompt)
 	mux.HandleFunc("/api/llm/test", a.handleLLMTest)
+	mux.HandleFunc("/api/llm/models", a.handleLLMModels)
+	mux.HandleFunc("/api/memory", a.handleMemory)
+	mux.HandleFunc("/api/memory/clear", a.handleMemoryClear)
+	mux.HandleFunc("/api/memory/history", a.handleMemoryHistory)
+	mux.HandleFunc("/api/memory/edit", a.handleMemoryEdit)
 	mux.HandleFunc("/api/mcp/refresh", a.handleMCPRefresh)
 	mux.HandleFunc("/api/logs/clear", a.handleClearLogs)
 	mux.HandleFunc("/api/quit", a.handleQuit)
@@ -611,6 +619,156 @@ func (a *App) handleLLMTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+}
+
+func (a *App) handleLLMModels(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		LLMURL       string `json:"llmUrl"`
+		LLMAPIKey    string `json:"llmApiKey"`
+		LLMTimeoutMS int    `json:"llmTimeoutMs"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	body.LLMURL = strings.TrimSpace(body.LLMURL)
+	if err := validateHTTPURL(body.LLMURL); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("LLM 地址无效: %w", err))
+		return
+	}
+	if body.LLMTimeoutMS < 1000 || body.LLMTimeoutMS > 120000 {
+		writeError(w, http.StatusBadRequest, errors.New("模型连接超时需在 1～120 秒之间"))
+		return
+	}
+	cfg := Config{LLMURL: body.LLMURL, LLMAPIKey: body.LLMAPIKey, LLMTimeoutMS: body.LLMTimeoutMS}
+	models, err := newLLMClient(cfg).models(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+func (a *App) handleMemory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 GET"))
+		return
+	}
+	memory, err := a.memory.load("")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory": memory.Memory, "turn": memory.Turn, "recent": memory.Recent, "version": memory.Version,
+	})
+}
+
+func (a *App) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 GET"))
+		return
+	}
+	var before int64
+	if raw := r.URL.Query().Get("before"); raw != "" {
+		var err error
+		before, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || before <= 0 {
+			writeError(w, http.StatusBadRequest, errors.New("历史游标无效"))
+			return
+		}
+	}
+	items, more, err := a.memory.historyPage(before, 20)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "more": more})
+}
+
+func (a *App) handleMemoryEdit(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		Version  string  `json:"version"`
+		Memory   *string `json:"memory"`
+		DeleteID int64   `json:"deleteId"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.DeleteID < 0 || (body.Memory == nil && body.DeleteID == 0) {
+		writeError(w, http.StatusBadRequest, errors.New("请选择要修改的记忆或历史"))
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running || a.testing {
+		writeError(w, http.StatusConflict, errors.New("请先停止监听后再修改记忆"))
+		return
+	}
+	current, err := a.memory.load("")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if body.Version != current.Version {
+		writeError(w, http.StatusConflict, errors.New("记忆已变化，请刷新后重试"))
+		return
+	}
+	if body.Memory != nil {
+		current.Memory = strings.TrimSpace(*body.Memory)
+		if err := validateMemory(current.Memory); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if err := a.memory.commit(current.Memory, memoryTurn{ID: current.Turn}, false, body.DeleteID, current.Version); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *App) handleMemoryClear(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		Memory  bool `json:"memory"`
+		History bool `json:"history"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if !body.Memory && !body.History {
+		writeError(w, http.StatusBadRequest, errors.New("请选择要清除的内容"))
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running || a.testing {
+		writeError(w, http.StatusConflict, errors.New("请先停止监听后再清除记忆"))
+		return
+	}
+	current, err := a.memory.load("")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if body.Memory {
+		current.Memory = emptyMemory
+	}
+	if err := a.memory.commit(current.Memory, memoryTurn{ID: current.Turn}, body.History, 0, current.Version); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (a *App) handleMCPRefresh(w http.ResponseWriter, r *http.Request) {

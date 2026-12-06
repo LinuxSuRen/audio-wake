@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -229,6 +230,51 @@ func (c *llmClient) endpoint() string {
 	default:
 		return base + "/v1/chat/completions"
 	}
+}
+
+func (c *llmClient) models(ctx context.Context) ([]string, error) {
+	base := strings.TrimRight(c.baseURL, "/")
+	base = strings.TrimSuffix(base, "/chat/completions")
+	if !strings.HasSuffix(base, "/v1") {
+		base += "/v1"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)
+	if err != nil {
+		return nil, fmt.Errorf("创建模型列表请求失败: %w", err)
+	}
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("获取模型列表失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("获取模型列表失败: 服务返回 HTTP %d", resp.StatusCode)
+	}
+	var result struct {
+		Data *[]struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&result); err != nil {
+		return nil, fmt.Errorf("解析模型列表失败: %w", err)
+	}
+	if result.Data == nil {
+		return nil, errors.New("模型列表响应缺少 data")
+	}
+	models := make([]string, 0, len(*result.Data))
+	seen := make(map[string]bool)
+	for _, item := range *result.Data {
+		id := strings.TrimSpace(item.ID)
+		if id != "" && !seen[id] {
+			models = append(models, id)
+			seen[id] = true
+		}
+	}
+	sort.Strings(models)
+	return models, nil
 }
 
 func buildIntentPrompt(tools []ToolInfo) string {

@@ -97,11 +97,12 @@ type Config struct {
 	IntentMode  string       `json:"intentMode"`
 	IntentRules []IntentRule `json:"intentRules"`
 
-	LLMURL       string `json:"llmUrl"`
-	LLMModel     string `json:"llmModel"`
-	LLMAPIKey    string `json:"llmApiKey"`
-	LLMTimeoutMS int    `json:"llmTimeoutMs"`
-	LLMMaxTools  int    `json:"llmMaxTools"`
+	LLMURL        string `json:"llmUrl"`
+	LLMModel      string `json:"llmModel"`
+	LLMAPIKey     string `json:"llmApiKey"`
+	LLMTimeoutMS  int    `json:"llmTimeoutMs"`
+	LLMMaxTools   int    `json:"llmMaxTools"`
+	MemoryEnabled bool   `json:"memoryEnabled"`
 
 	MCPAutoRun bool              `json:"mcpAutoRun"`
 	MCPServers []MCPServerConfig `json:"mcpServers"`
