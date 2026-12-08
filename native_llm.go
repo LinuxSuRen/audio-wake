@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,13 +44,17 @@ func (c nativeToolCall) toolName() string {
 }
 
 type nativeMessage struct {
-	Role       string           `json:"role"`
-	Content    string           `json:"content"`
-	ToolCalls  []nativeToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string           `json:"tool_call_id,omitempty"`
+	Role            string           `json:"role"`
+	Content         string           `json:"content"`
+	ToolCalls       []nativeToolCall `json:"tool_calls,omitempty"`
+	ToolCallID      string           `json:"tool_call_id,omitempty"`
+	CurrentQuestion bool             `json:"-"`
 }
 
 func (c *llmClient) nativeChat(ctx context.Context, messages []nativeMessage, tools []ToolInfo) (nativeMessage, error) {
+	if err := validateNativeToolPairs(messages); err != nil {
+		return nativeMessage{}, err
+	}
 	definitions := make([]any, 0, len(tools)+1)
 	definitions = append(definitions, map[string]any{
 		"type": "function",
@@ -70,11 +75,42 @@ func (c *llmClient) nativeChat(ctx context.Context, messages []nativeMessage, to
 			},
 		})
 	}
-	request := map[string]any{
-		"model": c.model, "messages": messages, "tools": definitions,
-		"parallel_tool_calls": false, "temperature": 0, "max_tokens": 4096,
-		"stream": false, "chat_template_kwargs": map[string]any{"enable_thinking": false},
+	limit := c.contextTokens
+	if limit <= 0 {
+		limit = defaultLLMContextTokens
 	}
+	reserve := min(maxNativeOutputTokens, max(256, limit/2))
+	buildRequest := func(messages []nativeMessage, maxTokens int) map[string]any {
+		return map[string]any{
+			"model": c.model, "messages": messages, "tools": definitions,
+			"parallel_tool_calls": false, "temperature": 0, "max_tokens": maxTokens,
+			"stream": false, "chat_template_kwargs": map[string]any{"enable_thinking": false},
+		}
+	}
+	compacted, estimate, err := fitNativeMessages(messages, limit, reserve, func(messages []nativeMessage) any {
+		return buildRequest(messages, maxNativeOutputTokens)
+	})
+	var budgetErr *contextBudgetExceededError
+	if errors.As(err, &budgetErr) && reserve > minNativeOutputTokens {
+		// 先尝试压缩旧内容；回答可短一些，不应因未用满最大回答额度而拒绝请求。
+		compacted, estimate, err = fitNativeMessages(messages, limit, minNativeOutputTokens, func(messages []nativeMessage) any {
+			return buildRequest(messages, maxNativeOutputTokens)
+		})
+	}
+	if err != nil {
+		return nativeMessage{}, err
+	}
+	if err := validateNativeToolPairs(compacted); err != nil {
+		return nativeMessage{}, err
+	}
+	if err := consumeDialogueStep(ctx, Config{}); err != nil {
+		return nativeMessage{}, err
+	}
+	outputTokens := min(maxNativeOutputTokens, limit-estimate)
+	if outputTokens < 1 {
+		return nativeMessage{}, fmt.Errorf("上下文预算没有剩余输出空间")
+	}
+	request := buildRequest(compacted, outputTokens)
 	out, err := c.doNativeChat(ctx, request)
 	if isUnsupportedLLMRequest(err) {
 		delete(request, "chat_template_kwargs")

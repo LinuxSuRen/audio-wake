@@ -14,11 +14,12 @@ import (
 )
 
 type llmClient struct {
-	baseURL string
-	model   string
-	apiKey  string
-	timeout time.Duration
-	http    *http.Client
+	baseURL       string
+	model         string
+	apiKey        string
+	timeout       time.Duration
+	contextTokens int
+	http          *http.Client
 }
 
 type intentResult struct {
@@ -43,12 +44,17 @@ func newLLMClient(cfg Config) *llmClient {
 	if timeout <= 0 {
 		timeout = defaultLLMTimeoutMS * time.Millisecond
 	}
+	contextTokens := cfg.LLMContextTokens
+	if contextTokens <= 0 {
+		contextTokens = defaultLLMContextTokens
+	}
 	return &llmClient{
-		baseURL: strings.TrimRight(cfg.LLMURL, "/"),
-		model:   cfg.LLMModel,
-		apiKey:  strings.TrimSpace(cfg.LLMAPIKey),
-		timeout: timeout,
-		http:    &http.Client{Timeout: timeout},
+		baseURL:       strings.TrimRight(cfg.LLMURL, "/"),
+		model:         cfg.LLMModel,
+		apiKey:        strings.TrimSpace(cfg.LLMAPIKey),
+		timeout:       timeout,
+		contextTokens: contextTokens,
+		http:          &http.Client{Timeout: timeout},
 	}
 }
 

@@ -17,7 +17,7 @@ func TestMemoryAPIHistoryAndDelete(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	request := httptest.NewRequest(http.MethodGet, "/api/memory/history", nil)
+	request := httptest.NewRequest(http.MethodGet, "/api/memory/history?speakerId=legacy", nil)
 	recorder := httptest.NewRecorder()
 	app.handleMemoryHistory(recorder, request)
 	var page struct {
@@ -28,7 +28,7 @@ func TestMemoryAPIHistoryAndDelete(t *testing.T) {
 		t.Fatalf("page = %+v, error = %v", page, err)
 	}
 	recorder = httptest.NewRecorder()
-	app.handleMemoryHistory(recorder, httptest.NewRequest(http.MethodGet, "/api/memory/history?before=6", nil))
+	app.handleMemoryHistory(recorder, httptest.NewRequest(http.MethodGet, "/api/memory/history?speakerId=legacy&before=6", nil))
 	if err := json.Unmarshal(recorder.Body.Bytes(), &page); err != nil || page.More || len(page.Items) != 5 || page.Items[0].ID != 5 {
 		t.Fatalf("second page = %+v, error = %v", page, err)
 	}
@@ -36,7 +36,7 @@ func TestMemoryAPIHistoryAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := fmt.Sprintf(`{"version":%q,"deleteId":3}`, current.Version)
+	body := fmt.Sprintf(`{"speakerId":"legacy","version":%q,"deleteId":3}`, current.Version)
 	recorder = httptest.NewRecorder()
 	app.handleMemoryEdit(recorder, httptest.NewRequest(http.MethodPost, "/api/memory/edit", strings.NewReader(body)))
 	if recorder.Code != http.StatusOK {

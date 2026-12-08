@@ -14,12 +14,17 @@ const rules = ref("[]");
 const serversRaw = ref("[]");
 const servers = ref([]);
 const serversError = ref("");
+const recommendations = ref([]);
+const recommendationsError = ref("");
 const models = ref([]);
 const modelsStatus = ref("填写地址和 API Key 后可获取模型列表，也可手动输入模型名称。");
 const memory = ref(null);
 const memoryError = ref("");
 const memoryDraft = ref("");
 const memoryDirty = ref(false);
+const speakers = ref([]);
+const selectedSpeaker = ref("legacy");
+const profileNames = reactive({});
 const history = ref([]);
 const historyMore = ref(false);
 const logsElement = ref(null);
@@ -31,6 +36,7 @@ const busyAction = ref(false);
 let modelKeyEditedFor = null;
 let modelRequest = 0;
 let modelTimer;
+let memoryRequest = 0;
 let toastTimer;
 let events;
 let observer;
@@ -40,6 +46,7 @@ const tabs = [
   { id: "semantic", label: "语义与模型" },
   { id: "mcp", label: "MCP 工具" },
   { id: "files", label: "语音与文件" },
+  { id: "speakers", label: "声纹与身份" },
   { id: "memory", label: "个人记忆" },
 ];
 const statusMeta = {
@@ -140,6 +147,32 @@ function addServer() {
   if (!parseServers()) return notify(serversError.value, true);
   servers.value.push({ name: "", command: "" });
   syncServers();
+}
+
+async function loadRecommendations() {
+  try {
+    const data = await api("/api/mcp/recommendations");
+    recommendations.value = data.recommendations || [];
+    recommendationsError.value = "";
+  } catch (err) {
+    recommendationsError.value = err.message;
+  }
+}
+
+function recommendationAdded(item) {
+  return servers.value.some((server) => (server.args || []).includes(item.package));
+}
+
+function addRecommendedServer(item) {
+  if (!parseServers()) return notify(serversError.value, true);
+  if (recommendationAdded(item)) return notify("此服务已在列表中，可检查是否启用。");
+  const server = JSON.parse(JSON.stringify(item.config));
+  const base = server.name;
+  let suffix = 2;
+  while (servers.value.some((existing) => existing.name === server.name)) server.name = `${base}${suffix++}`;
+  servers.value.push(server);
+  syncServers();
+  notify("已添加到设置草稿，保存全部设置后刷新工具或重新开始监听。");
 }
 
 function changeArgs(server, value) {
@@ -252,34 +285,41 @@ async function testModel() {
 
 async function loadMemory() {
   if (memoryDirty.value) return;
+  const speakerId = selectedSpeaker.value;
+  const request = ++memoryRequest;
   try {
-    memory.value = await api("/api/memory");
-    memoryDraft.value = memory.value.memory;
-    const page = await api("/api/memory/history");
+    const current = await api(`/api/memory?speakerId=${encodeURIComponent(speakerId)}`);
+    const page = await api(`/api/memory/history?speakerId=${encodeURIComponent(speakerId)}`);
+    if (request !== memoryRequest || selectedSpeaker.value !== speakerId) return;
+    memory.value = current;
+    memoryDraft.value = current.memory;
     history.value = page.items || [];
     historyMore.value = page.more;
     memoryError.value = "";
   } catch (err) {
-    memoryError.value = err.message;
+    if (request === memoryRequest) memoryError.value = err.message;
   }
 }
 
 async function loadMoreHistory() {
+  const speakerId = selectedSpeaker.value;
+  const request = memoryRequest;
   try {
     const before = history.value[history.value.length - 1]?.id;
     if (!before) return;
-    const page = await api(`/api/memory/history?before=${before}`);
+    const page = await api(`/api/memory/history?speakerId=${encodeURIComponent(speakerId)}&before=${before}`);
+    if (request !== memoryRequest || speakerId !== selectedSpeaker.value) return;
     history.value.push(...(page.items || []));
     historyMore.value = page.more;
   } catch (err) {
-    memoryError.value = err.message;
+    if (request === memoryRequest) memoryError.value = err.message;
   }
 }
 
 async function editMemory(deleteId = 0) {
   if (!memory.value) return;
   if (deleteId && !confirm("删除这条历史？相关信息可能仍在其他历史或长期记忆中。")) return;
-  const body = { version: memory.value.version };
+  const body = { version: memory.value.version, speakerId: selectedSpeaker.value };
   if (deleteId) body.deleteId = deleteId;
   else body.memory = memoryDraft.value;
   const data = await action("/api/memory/edit", deleteId ? "历史记录已删除，请检查其他相关内容" : "长期记忆已保存", body);
@@ -292,7 +332,7 @@ async function editMemory(deleteId = 0) {
 async function clearMemory(clearMemoryFile, clearHistory) {
   const subject = clearMemoryFile && clearHistory ? "长期记忆和全部历史" : clearMemoryFile ? "长期记忆" : "全部历史";
   if (!confirm(`确定要清除${subject}吗？此操作无法撤销。`)) return;
-  const result = await action("/api/memory/clear", `${subject}已清除`, { memory: clearMemoryFile, history: clearHistory });
+  const result = await action("/api/memory/clear", `${subject}已清除`, { speakerId: selectedSpeaker.value, memory: clearMemoryFile, history: clearHistory });
   if (result) {
     memoryDirty.value = false;
     await loadMemory();
@@ -301,7 +341,47 @@ async function clearMemory(clearMemoryFile, clearHistory) {
 
 function selectTab(id) {
   tab.value = id;
+  if (id === "speakers" || id === "memory") loadSpeakers();
+  if (id === "mcp") loadRecommendations();
   if (id === "memory") loadMemory();
+}
+
+async function loadSpeakers() {
+  try {
+    const result = await api("/api/speakers");
+    speakers.value = result.speakers || [];
+    for (const speaker of speakers.value) profileNames[speaker.id] = speaker.name;
+  } catch (err) {
+    notify(err.message, true);
+  }
+}
+
+async function editSpeaker(speaker, remove = false) {
+  if (remove && !confirm(`删除 ${speaker.name} 的声纹、长期记忆和全部历史？此操作无法撤销。`)) return;
+  const result = await action("/api/speakers/edit", remove ? "声纹及个人数据已删除" : "姓名已更新", {
+    id: speaker.id, name: profileNames[speaker.id], delete: remove,
+  });
+  if (result) {
+    if (remove && selectedSpeaker.value === speaker.id) {
+      selectedSpeaker.value = "legacy";
+      memoryDirty.value = false;
+      memory.value = null;
+      history.value = [];
+    }
+    await loadSpeakers();
+  }
+}
+
+async function selectMemorySpeaker(event) {
+  if (memoryDirty.value && !confirm("切换档案将放弃未保存的记忆修改，是否继续？")) {
+    event.target.value = selectedSpeaker.value;
+    return;
+  }
+  selectedSpeaker.value = event.target.value;
+  memoryDirty.value = false;
+  memory.value = null;
+  history.value = [];
+  await loadMemory();
 }
 
 function showPage(next) {
@@ -388,7 +468,7 @@ onBeforeUnmount(() => {
           <div v-if="!logs.length" class="empty"><div class="empty-icon">···</div><p>还没有记录</p><span>开始监听并说「小派」试试</span></div>
           <div v-for="log in logs" :key="log.id" class="log-item" :class="log.kind">
             <div class="log-icon">{{ (logMeta[log.kind] || logMeta.info)[0] }}</div>
-            <div class="log-body"><div class="log-meta"><span class="log-kind">{{ (logMeta[log.kind] || logMeta.info)[1] }}</span><span>{{ log.time }}</span></div><div class="log-text">{{ log.text }}</div></div>
+            <div class="log-body"><div class="log-meta"><span class="log-kind">{{ (logMeta[log.kind] || logMeta.info)[1] }}</span><span v-if="log.speakerName">{{ log.speakerName }}<template v-if="log.speakerId"> · {{ log.speakerId.slice(0, 8) }}</template></span><span>{{ log.time }}</span></div><div class="log-text">{{ log.text }}</div></div>
           </div>
         </div>
       </section>
@@ -425,8 +505,11 @@ onBeforeUnmount(() => {
               <label>模型名称<input v-model="config.llmModel" list="models" spellcheck="false" placeholder="选择或输入模型名称"><datalist id="models"><option v-for="model in models" :key="model" :value="model"></option></datalist></label>
               <label>API Key（在线服务）<input v-model="config.llmApiKey" type="password" autocomplete="off" placeholder="本地服务留空" @input="modelInput('key')" @change="modelChanged('key')"></label>
               <label>超时<span class="input-unit"><input v-model.number="config.llmTimeoutSec" type="number" min="1" max="120"><em>秒</em></span></label>
-              <label>最多工具<input v-model.number="config.llmMaxTools" type="number" min="1" max="64"></label>
+              <label>工具总上限（全部服务）<input v-model.number="config.llmMaxTools" type="number" min="1" max="64"></label>
+              <label>单次对话步骤上限<input v-model.number="config.llmMaxSteps" type="number" min="1" max="600"></label>
+              <label>模型上下文窗口（tokens）<input v-model.number="config.llmContextTokens" type="number" min="2048" max="1048576"></label>
             </fieldset>
+            <p class="hint">默认最多 60 步，不是最多聊 60 轮。按配置窗口保守估算输入并压缩，包含工具定义和输出预留；不是精确 tokenizer 计数，请按实际模型窗口设置。压缩不重置步骤上限。</p>
             <div class="semantic-actions"><button class="ghost" :disabled="locked" @click="loadModels">获取模型列表</button><button class="ghost" :disabled="locked || busyAction" @click="testModel">测试连接</button></div><p class="hint" role="status">{{ modelsStatus }}</p>
             <div class="raw-keywords"><div class="raw-head">意图规则（JSON）</div><textarea v-model="rules" :disabled="locked" rows="8" spellcheck="false" @input="rulesDirty = true"></textarea><p class="hint">规则按顺序匹配关键词；args 支持 {text}、{rest}、{keyword}。本地命令只能由规则触发。</p></div>
           </section>
@@ -434,6 +517,11 @@ onBeforeUnmount(() => {
 
         <div v-show="tab === 'mcp'" id="panel-mcp" class="side" role="tabpanel" aria-labelledby="tab-mcp" tabindex="0">
           <section class="card"><div class="card-head"><div><h2>MCP 工具</h2><p class="sub">配置服务器并查看发现的工具</p></div><span class="badge">{{ tools.length }} 工具</span></div>
+            <div class="raw-keywords"><div class="raw-head">推荐服务</div>
+              <p v-if="recommendationsError" class="hint">{{ recommendationsError }} <button class="ghost" @click="loadRecommendations">重试</button></p>
+              <div v-for="item in recommendations" :key="item.id" class="tool-item"><strong>{{ item.title }}</strong><code>{{ item.package }}</code><span>{{ item.description }}</span><button class="secondary small" :disabled="locked || busyAction || recommendationAdded(item)" @click="addRecommendedServer(item)">{{ recommendationAdded(item) ? "已添加" : "添加此服务" }}</button></div>
+              <p class="hint">点击只添加配置草稿，不会立即安装或启动。保存后刷新工具将启动已启用的服务；可同时添加多个服务，工具总数受「工具总上限」限制。</p>
+            </div>
             <label class="switch-row"><input v-model="config.mcpAutoRun" :disabled="locked" type="checkbox">识别后自动执行工具/命令</label>
             <div class="raw-keywords"><div class="raw-head"><span>服务器</span><button class="secondary small" :disabled="locked || busyAction" @click="action('/api/mcp/refresh', d => d.message)">刷新工具</button></div>
               <fieldset :disabled="locked">
@@ -466,9 +554,31 @@ onBeforeUnmount(() => {
           </section>
         </div>
 
+        <div v-show="tab === 'speakers'" id="panel-speakers" class="side" role="tabpanel" aria-labelledby="tab-speakers" tabindex="0">
+          <section class="card"><div class="card-head"><div><h2>声纹与身份</h2><p class="sub">默认启用，正常聊天自动建立本地声纹档案。</p></div></div>
+            <label class="switch-row"><input v-model="config.speakerEnabled" :disabled="locked" type="checkbox">按声音区分说话人与对话上下文</label>
+            <fieldset class="settings-grid" :disabled="locked">
+              <label>声纹模型路径<input v-model="config.speakerModel" spellcheck="false"></label>
+              <label>匹配阈值<input v-model.number="config.speakerMatchThreshold" type="number" min="0.01" max="0.99" step="0.01"></label>
+              <label>新说话人阈值<input v-model.number="config.speakerNewThreshold" type="number" min="0.01" max="0.99" step="0.01"></label>
+              <label>候选最小分差<input v-model.number="config.speakerMargin" type="number" min="0.01" max="0.99" step="0.01"></label>
+              <label>最短有效人声（毫秒）<input v-model.number="config.speakerMinSpeechMs" type="number" min="1000" max="10000" step="100"></label>
+            </fieldset>
+            <p class="hint">后台自动匹配和记录，无需确认身份。仅清晰且明显属于新人的语音会建立“陌生人”档案；可说“我叫张三”更新名字。阈值是需按麦克风和环境校准的起点。过短或不确定时仍正常理解本次话语，不读写个人记忆，不继承他人的操作。</p>
+            <p class="hint">声纹属于敏感生物识别数据：向量仅保存在本机，不保存原始录音，不上传向量。关闭不会删除已有数据，关闭后恢复原共享模式。重放或合成声音可能冒用身份，不可代替强身份认证；共享界面和扬声器不提供隐私访问控制。</p>
+            <button class="ghost" @click="loadSpeakers">刷新档案</button>
+            <div v-for="speaker in speakers" :key="speaker.id" class="raw-keywords">
+              <div class="raw-head">{{ speaker.name }} · {{ speaker.id.slice(0, 8) }}</div>
+              <div class="inline-field"><input v-model="profileNames[speaker.id]" :disabled="locked || busyAction" maxlength="32"><button class="secondary small" :disabled="locked || busyAction" @click="editSpeaker(speaker)">改名</button><button class="ghost" :disabled="locked || busyAction" @click="editSpeaker(speaker, true)">删除声纹及个人数据</button></div>
+            </div>
+            <p v-if="!speakers.length" class="hint">尚无声纹档案。模型缺失时请运行模型下载脚本，或关闭声纹并保存设置。</p>
+          </section>
+        </div>
+
         <div v-show="tab === 'memory'" id="panel-memory" class="side" role="tabpanel" aria-labelledby="tab-memory" tabindex="0">
           <section class="card"><div class="card-head"><div><h2>个人记忆</h2><p class="sub">默认关闭；只在大模型模式下使用。</p></div></div>
             <label class="switch-row"><input v-model="config.memoryEnabled" :disabled="locked" type="checkbox">启用长期记忆和历史检索</label>
+            <label>查看档案<select :value="selectedSpeaker" :disabled="busyAction" @change="selectMemorySpeaker"><option value="legacy">旧共享记忆（不自动分配给说话人）</option><option v-for="speaker in speakers" :key="speaker.id" :value="speaker.id">{{ speaker.name }} · {{ speaker.id.slice(0, 8) }}</option></select></label>
             <p class="hint">启用后对话会保存在本机；使用在线模型时，相关记忆和历史会发送到该服务。关闭不会删除已有数据。任务仅记录，不会主动定时提醒。</p>
             <p v-if="memoryError" class="hint">{{ memoryError }}</p>
             <template v-if="memory"><div class="raw-keywords"><div class="raw-head"><span>长期记忆（第 {{ memory.turn }} 轮）</span><button class="ghost" @click="memoryDirty = false; loadMemory()">放弃草稿并刷新</button></div><textarea v-model="memoryDraft" :disabled="locked" rows="10" spellcheck="false" @input="memoryDirty = true"></textarea><p class="hint">保留四节及各项限制；单独删除一条历史不会自动删除相关记忆。</p><button class="secondary small" :disabled="locked || busyAction || !memoryDirty" @click="editMemory()">保存记忆</button></div>

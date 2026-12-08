@@ -93,6 +93,29 @@ func TestReadyPromptConfigDefaultAndPersistence(t *testing.T) {
 	}
 }
 
+func TestSpeakerAndDialogueConfigMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"llmUrl":"http://127.0.0.1:8080"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil || !cfg.SpeakerEnabled || cfg.LLMMaxSteps != 60 || cfg.LLMContextTokens != 8192 {
+		t.Fatalf("migration: speaker=%v, steps=%d, context=%d, err=%v", cfg.SpeakerEnabled, cfg.LLMMaxSteps, cfg.LLMContextTokens, err)
+	}
+	cfg.SpeakerEnabled, cfg.LLMMaxSteps = false, 80
+	if err := saveConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadConfig(path)
+	if err != nil || cfg.SpeakerEnabled || cfg.LLMMaxSteps != 80 {
+		t.Fatalf("explicit settings not preserved: %+v, %v", cfg, err)
+	}
+	cfg.SpeakerNewThreshold = cfg.SpeakerMatchThreshold
+	if err := cfg.validate(); err == nil {
+		t.Fatal("overlapping new/match thresholds accepted")
+	}
+}
+
 func TestTTSEngineConfig(t *testing.T) {
 	cfg := defaultConfig()
 	if cfg.TTSEngine != ttsEngineSherpa {

@@ -10,6 +10,8 @@
 # Local runtime settings (may contain API keys and machine-specific paths)
 /settings.json
 .audio-wake-memory/
+.audio-wake-speakers/
+.audio-wake-mcp-memory.jsonl
 
 # Downloaded speech models (large, not part of the source repository)
 /models/

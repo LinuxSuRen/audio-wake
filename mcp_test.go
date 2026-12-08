@@ -2,13 +2,77 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func TestMultipleMCPServersDiscoverAndRouteSameNamedTools(t *testing.T) {
+	var calls [2]atomic.Int32
+	var endpoints []string
+	for index := range calls {
+		server := mcp.NewServer(&mcp.Implementation{Name: "server", Version: "1"}, nil)
+		mcp.AddTool(server, &mcp.Tool{Name: "ping"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+			calls[index].Add(1)
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+		})
+		httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+		defer httpServer.Close()
+		endpoints = append(endpoints, httpServer.URL)
+	}
+	cfg := defaultConfig()
+	cfg.MCPServers = []MCPServerConfig{{Name: "first", URL: endpoints[0]}, {Name: "second", URL: endpoints[1]}}
+	manager := newMCPManager()
+	defer manager.Close()
+	report := manager.Connect(context.Background(), cfg)
+	if report.Servers != 2 || report.Tools != 2 || len(report.Warnings) != 0 {
+		t.Fatalf("connect = %+v", report)
+	}
+	for _, name := range []string{"first__ping", "second__ping"} {
+		if _, _, err := manager.Call(context.Background(), name, map[string]any{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls[0].Load() != 1 || calls[1].Load() != 1 {
+		t.Fatal("same-named tools were routed to the wrong server")
+	}
+	cfg.LLMMaxTools = 1
+	report = manager.Connect(context.Background(), cfg)
+	if report.Servers != 2 || report.Tools != 1 || !strings.Contains(strings.Join(report.Warnings, " "), "工具上限") {
+		t.Fatalf("global tool cap = %+v", report)
+	}
+}
+
+func TestMCPMemoryRecommendation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	app := newApp(defaultConfig(), path)
+	response := httptest.NewRecorder()
+	app.handleMCPRecommendations(response, httptest.NewRequest(http.MethodGet, "/api/mcp/recommendations", nil))
+	var result struct {
+		Recommendations []struct {
+			Config MCPServerConfig `json:"config"`
+		} `json:"recommendations"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || len(result.Recommendations) != 1 {
+		t.Fatalf("response: %s, error=%v", response.Body.String(), err)
+	}
+	server := result.Recommendations[0].Config
+	if !strings.Contains(strings.Join(server.Args, " "), "@modelcontextprotocol/server-memory") ||
+		len(server.Env) != 1 || server.Env[0] != "MEMORY_FILE_PATH="+filepath.Join(filepath.Dir(path), ".audio-wake-mcp-memory.jsonl") {
+		t.Fatalf("recommendation = %+v", server)
+	}
+	cfg := defaultConfig()
+	cfg.MCPServers = []MCPServerConfig{server}
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestFailedCallInvalidatesToolsWithoutRetry(t *testing.T) {
 	var available atomic.Bool

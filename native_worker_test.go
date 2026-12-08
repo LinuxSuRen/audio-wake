@@ -20,11 +20,11 @@ func TestIntentWorkerChatsWithoutMCPTools(t *testing.T) {
 	app := newApp(cfg, "")
 	app.running = true
 	app.voicePrompts = make(chan spokenMessage, 2)
-	jobs := make(chan string, 1)
+	jobs := make(chan intentRequest, 1)
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	go app.runIntentWorker(ctx, cfg, jobs, done)
-	jobs <- "你好"
+	jobs <- newIntentRequest("你好", speakerIdentity{})
 	select {
 	case spoken := <-app.voicePrompts:
 		if spoken.text != "你好。" {

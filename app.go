@@ -16,10 +16,12 @@ import (
 )
 
 type LogEntry struct {
-	ID   int64  `json:"id"`
-	Time string `json:"time"`
-	Kind string `json:"kind"`
-	Text string `json:"text"`
+	ID          int64  `json:"id"`
+	Time        string `json:"time"`
+	Kind        string `json:"kind"`
+	Text        string `json:"text"`
+	SpeakerID   string `json:"speakerId,omitempty"`
+	SpeakerName string `json:"speakerName,omitempty"`
 }
 
 const maskedTTSAPIKey = "********"
@@ -54,7 +56,7 @@ type App struct {
 	keywordRaw string
 
 	intent       IntentStatus
-	intentCh     chan string
+	intentCh     chan intentRequest
 	intentDone   chan struct{}
 	intentCancel context.CancelFunc
 	voicePrompts chan spokenMessage
@@ -105,13 +107,13 @@ func (a *App) Start() error {
 
 	var (
 		intentCtx  context.Context
-		intentJobs chan string
+		intentJobs chan intentRequest
 		intentDone chan struct{}
 	)
 	if cfg.IntentEnabled() {
 		var intentCancel context.CancelFunc
 		intentCtx, intentCancel = context.WithCancel(context.Background())
-		intentJobs = make(chan string, 1)
+		intentJobs = make(chan intentRequest, 1)
 		intentDone = make(chan struct{})
 		a.intentCancel = intentCancel
 		a.intentCh = intentJobs
@@ -446,7 +448,10 @@ func (a *App) routes(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/memory/clear", a.handleMemoryClear)
 	mux.HandleFunc("/api/memory/history", a.handleMemoryHistory)
 	mux.HandleFunc("/api/memory/edit", a.handleMemoryEdit)
+	mux.HandleFunc("/api/speakers", a.handleSpeakers)
+	mux.HandleFunc("/api/speakers/edit", a.handleSpeakerEdit)
 	mux.HandleFunc("/api/mcp/refresh", a.handleMCPRefresh)
+	mux.HandleFunc("/api/mcp/recommendations", a.handleMCPRecommendations)
 	mux.HandleFunc("/api/logs/clear", a.handleClearLogs)
 	mux.HandleFunc("/api/quit", a.handleQuit)
 	mux.Handle("/", ui)
@@ -657,7 +662,14 @@ func (a *App) handleMemory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 GET"))
 		return
 	}
-	memory, err := a.memory.load("")
+	a.mu.Lock()
+	store, err := a.selectedMemory(r.URL.Query().Get("speakerId"))
+	a.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	memory, err := store.load("")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -682,7 +694,14 @@ func (a *App) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	items, more, err := a.memory.historyPage(before, 20)
+	a.mu.Lock()
+	store, err := a.selectedMemory(r.URL.Query().Get("speakerId"))
+	a.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	items, more, err := store.historyPage(before, 20)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -695,9 +714,10 @@ func (a *App) handleMemoryEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Version  string  `json:"version"`
-		Memory   *string `json:"memory"`
-		DeleteID int64   `json:"deleteId"`
+		SpeakerID string  `json:"speakerId"`
+		Version   string  `json:"version"`
+		Memory    *string `json:"memory"`
+		DeleteID  int64   `json:"deleteId"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -712,7 +732,12 @@ func (a *App) handleMemoryEdit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("请先停止监听后再修改记忆"))
 		return
 	}
-	current, err := a.memory.load("")
+	store, err := a.selectedMemory(body.SpeakerID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	current, err := store.load("")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -728,7 +753,7 @@ func (a *App) handleMemoryEdit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := a.memory.commit(current.Memory, memoryTurn{ID: current.Turn}, false, body.DeleteID, current.Version); err != nil {
+	if err := store.commit(current.Memory, memoryTurn{ID: current.Turn}, false, body.DeleteID, current.Version); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -740,8 +765,9 @@ func (a *App) handleMemoryClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Memory  bool `json:"memory"`
-		History bool `json:"history"`
+		SpeakerID string `json:"speakerId"`
+		Memory    bool   `json:"memory"`
+		History   bool   `json:"history"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -756,7 +782,12 @@ func (a *App) handleMemoryClear(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, errors.New("请先停止监听后再清除记忆"))
 		return
 	}
-	current, err := a.memory.load("")
+	store, err := a.selectedMemory(body.SpeakerID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	current, err := store.load("")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -764,7 +795,7 @@ func (a *App) handleMemoryClear(w http.ResponseWriter, r *http.Request) {
 	if body.Memory {
 		current.Memory = emptyMemory
 	}
-	if err := a.memory.commit(current.Memory, memoryTurn{ID: current.Turn}, body.History, 0, current.Version); err != nil {
+	if err := store.commit(current.Memory, memoryTurn{ID: current.Turn}, body.History, 0, current.Version); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}

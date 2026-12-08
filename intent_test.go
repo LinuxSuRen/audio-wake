@@ -44,7 +44,7 @@ func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
 	app := newApp(cfg, "")
 	app.running = true
 	app.voicePrompts = make(chan spokenMessage, 8)
-	jobs := make(chan string, 1)
+	jobs := make(chan intentRequest, 1)
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	go app.runIntentWorker(ctx, cfg, jobs, done)
@@ -58,7 +58,7 @@ func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("startup failure was not spoken")
 	}
-	jobs <- "其他请求"
+	jobs <- newIntentRequest("其他请求", speakerIdentity{})
 	for _, expected := range []string{"重新连接", "设备控制不可用"} {
 		select {
 		case msg := <-app.voicePrompts:
@@ -73,7 +73,7 @@ func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
 		t.Fatal("tool called while server unavailable")
 	}
 	available.Store(true)
-	jobs <- "查询状态"
+	jobs <- newIntentRequest("查询状态", speakerIdentity{})
 	for _, expected := range []string{"重新连接", "已连接"} {
 		select {
 		case msg := <-app.voicePrompts:
@@ -111,7 +111,7 @@ func TestIntentWorkerLocalCommandDoesNotReconnectMCP(t *testing.T) {
 	app := newApp(cfg, "")
 	app.running = true
 	app.voicePrompts = make(chan spokenMessage, 8)
-	jobs := make(chan string, 1)
+	jobs := make(chan intentRequest, 1)
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	go app.runIntentWorker(ctx, cfg, jobs, done)
@@ -122,7 +122,7 @@ func TestIntentWorkerLocalCommandDoesNotReconnectMCP(t *testing.T) {
 		t.Fatal("startup connection did not finish")
 	}
 	initial := requests.Load()
-	jobs <- "本地"
+	jobs <- newIntentRequest("本地", speakerIdentity{})
 	deadline := time.After(5 * time.Second)
 	for app.state().Intent.LastAt == "" {
 		select {

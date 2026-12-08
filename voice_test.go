@@ -15,6 +15,44 @@ import (
 	"time"
 )
 
+func TestProcessingErrorsSpeakPlainLanguageButPreserveDiagnostics(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    error
+		spoken string
+	}{
+		{"budget", fmt.Errorf("模型请求: %w", contextBudgetError(8300, 512, 8192, "没有可继续压缩的完整轮次")),
+			"处理请求失败，这次需要处理的内容有些多，请把问题分成几次告诉我。"},
+		{"timeout", fmt.Errorf("POST request: %w", context.DeadlineExceeded),
+			"处理请求失败，这次等得有点久，请先确认事情是否已经办好。"},
+		{"unknown", errors.New("HTTP 500 at https://example.invalid/private?token=diagnostic-marker"),
+			"处理请求失败，刚才没能顺利处理您的请求，请先确认事情是否已经办好。"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app := newApp(defaultConfig(), "")
+			app.running = true
+			app.voicePrompts = make(chan spokenMessage, 1)
+			ctx := context.WithValue(context.Background(), speakerTurnKey{}, speakerTurn{
+				Speaker: speakerIdentity{ID: "speaker-a", Name: "张三", Reliable: true}, RequestID: "request-a",
+			})
+			app.finishIntentFor(ctx, "tool", "args", "", tt.err)
+			select {
+			case message := <-app.voicePrompts:
+				if message.text != tt.spoken || message.speakerID != "speaker-a" || message.requestID != "request-a" {
+					t.Fatalf("spoken error = %+v", message)
+				}
+			default:
+				t.Fatal("missing spoken error")
+			}
+			state := app.state()
+			if state.Intent.LastError != tt.err.Error() || len(state.Logs) != 1 || state.Logs[0].Text != tt.err.Error() {
+				t.Fatalf("detailed diagnostic was lost: %+v", state.Intent)
+			}
+		})
+	}
+}
+
 func TestGreetingUsesLLMAndRecentContext(t *testing.T) {
 	var messages []dialogueMessage
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -31,6 +69,7 @@ func TestGreetingUsesLLMAndRecentContext(t *testing.T) {
 	}))
 	defer server.Close()
 	cfg := defaultConfig()
+	cfg.SpeakerEnabled = false
 	cfg.IntentMode = intentModeLLM
 	cfg.LLMURL = server.URL
 	app := newApp(cfg, "")
@@ -51,6 +90,12 @@ func TestGreetingUsesLLMAndRecentContext(t *testing.T) {
 	app.greeting(context.Background(), cfg, true)
 	if !strings.Contains(messages[1].Content, "监听刚刚启动") {
 		t.Fatalf("ready context = %+v", messages)
+	}
+	cfg.SpeakerEnabled = true
+	app.intentLastAt = time.Now()
+	app.greeting(context.Background(), cfg, false)
+	if strings.Contains(messages[1].Content, "客厅温度") || strings.Contains(messages[1].Content, "二十度") {
+		t.Fatalf("another speaker's context was sent before identification: %+v", messages)
 	}
 }
 
@@ -205,16 +250,6 @@ func TestOfflineAutoTimeBudgetAndSlowModel(t *testing.T) {
 	}
 	if _, err := synth.generateOffline(context.Background(), generate); err == nil || calls != 1 {
 		t.Fatalf("slow model should be skipped: calls = %d, err = %v", calls, err)
-	}
-}
-
-func TestSpokenToolConfirmationIncludesArguments(t *testing.T) {
-	tool := ToolInfo{Server: "panel", Original: "set_switch", Title: "打开或关闭电子开关"}
-	text := spokenToolConfirmation(tool, map[string]any{"name": "客厅灯", "on": false, "pin": 17})
-	for _, want := range []string{"panel", "打开或关闭电子开关", "客厅灯", "关闭", "17", "确认执行", "取消"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("confirmation %q missing %q", text, want)
-		}
 	}
 }
 

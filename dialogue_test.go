@@ -100,7 +100,7 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	}
 	select {
 	case question := <-app.voicePrompts:
-		if !strings.Contains(question.text, "灯") || !strings.Contains(question.text, "打开") || !question.waitForReply {
+		if !strings.Contains(question.text, "确认执行") || !strings.Contains(question.text, "取消") || !question.waitForReply {
 			t.Fatalf("spoken confirmation = %+v", question)
 		}
 	default:
