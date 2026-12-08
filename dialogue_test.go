@@ -143,6 +143,88 @@ func TestDialogueConfirmationCancellation(t *testing.T) {
 	}
 }
 
+func TestExplicitConfirmationWaiver(t *testing.T) {
+	for _, phrase := range []string{"打开摄像头，不用确认", "打开摄像头，不需要再次确认", "打开摄像头，无需确认"} {
+		if !explicitConfirmationWaiver(phrase) {
+			t.Errorf("%q should waive the follow-up confirmation", phrase)
+		}
+	}
+	for _, phrase := range []string{"打开摄像头，请先确认", "确认后再打开摄像头", "打开摄像头，不要未经确认"} {
+		if explicitConfirmationWaiver(phrase) {
+			t.Errorf("%q must not waive the follow-up confirmation", phrase)
+		}
+	}
+	if got := confirmationResponse("确认打开摄像头"); got != 1 {
+		t.Fatalf("confirmationResponse() = %d, want affirmative", got)
+	}
+	if got := confirmationResponse("确认是否打开摄像头"); got != 0 {
+		t.Fatalf("confirmationResponse() = %d, want not a confirmation", got)
+	}
+}
+
+func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
+	var calls atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "set_switch", InputSchema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+			"on":   map[string]any{"type": "boolean"},
+		},
+		"required": []string{"name", "on"},
+	}}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "已打开"}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeRules
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	cfg.IntentRules = []IntentRule{{
+		Name: "打开摄像头", Keywords: []string{"打开摄像头"}, Tool: "panel.set_switch",
+		Args: map[string]any{"name": "摄像头", "on": true},
+	}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 2)
+	d := &dialogue{}
+	app.runIntentDialogue(context.Background(), nil, mgr, cfg, "打开摄像头，不用确认", d)
+	if calls.Load() != 1 || d.pending != nil || d.confirmationWaived {
+		t.Fatalf("explicit waiver did not execute exactly once: calls=%d, dialogue=%+v", calls.Load(), d)
+	}
+	if answer := <-app.voicePrompts; answer.waitForReply {
+		t.Fatalf("explicit waiver still requested confirmation: %+v", answer)
+	}
+
+	app.runIntentDialogue(context.Background(), nil, mgr, cfg, "打开摄像头", d)
+	if calls.Load() != 1 || d.pending == nil {
+		t.Fatalf("confirmation waiver leaked to a later action: calls=%d, pending=%+v", calls.Load(), d.pending)
+	}
+	if question := <-app.voicePrompts; !question.waitForReply || !strings.Contains(question.text, "确认执行") {
+		t.Fatalf("later action should require confirmation: %+v", question)
+	}
+
+	unknownApp := newApp(cfg, "")
+	unknownApp.running = true
+	unknownApp.voicePrompts = make(chan spokenMessage, 1)
+	unknownCtx := context.WithValue(context.Background(), speakerTurnKey{}, speakerTurn{Speaker: uncertainSpeakerIdentity()})
+	unknownApp.runIntentDialogue(unknownCtx, nil, mgr, cfg, "打开摄像头", &dialogue{})
+	if calls.Load() != 1 {
+		t.Fatal("an unidentified speaker's operation was executed")
+	}
+	if question := <-unknownApp.voicePrompts; !question.waitForReply || !strings.Contains(question.text, "发起者") {
+		t.Fatalf("unidentified operation response = %+v", question)
+	}
+}
+
 func TestExpiredConfirmationDoesNotExecute(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeLLM

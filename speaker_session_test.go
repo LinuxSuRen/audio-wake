@@ -257,19 +257,64 @@ func TestSpeakerCannotConfirmAnotherSpeakersTool(t *testing.T) {
 		t.Fatalf("missing confirmation: %+v", question)
 	}
 	for _, speaker := range []speakerIdentity{b, uncertainSpeakerIdentity()} {
-		answer := send("确认", speaker)
-		if strings.Contains(answer.text, "身份") || strings.Contains(answer.text, "声音") || strings.Contains(answer.text, "属于您") {
-			t.Fatalf("speaker matching should remain implicit: %q", answer.text)
+		answer := send("确认打开灯", speaker)
+		if !answer.waitForReply || !strings.Contains(answer.text, "发起者") {
+			t.Fatalf("foreign confirmation should preserve the owner's pending operation: %+v", answer)
+		}
+		if strings.Contains(answer.text, "张三") || strings.Contains(answer.text, "panel__set") {
+			t.Fatalf("pending operation details leaked to another speaker: %q", answer.text)
 		}
 	}
-	if modelRequests.Load() != 3 {
-		t.Fatal("unmatched confirmations were blocked instead of being understood normally")
+	if modelRequests.Load() != 1 {
+		t.Fatalf("foreign confirmations were sent to the model: requests=%d", modelRequests.Load())
 	}
 	if calls.Load() != 0 {
 		t.Fatal("another speaker confirmed the operation")
 	}
-	send("我确认执行刚才的操作", a)
+	send("确认打开灯", a)
 	if calls.Load() != 1 {
 		t.Fatalf("original speaker could not confirm: calls=%d, error=%s", calls.Load(), app.state().Intent.LastError)
+	}
+}
+
+func TestUnknownSpeakerCannotStartUnownedToolConfirmation(t *testing.T) {
+	var calls atomic.Int32
+	panel := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(panel, &mcp.Tool{Name: "set"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "完成"}}}, nil, nil
+	})
+	mcpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return panel }, nil))
+	defer mcpServer.Close()
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"set-1","type":"function","function":{"name":"panel__set","arguments":"{}"}}]}}]}`)
+	}))
+	defer model.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode, cfg.LLMURL = intentModeLLM, model.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpServer.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 1)
+	ctx := context.WithValue(context.Background(), speakerTurnKey{}, speakerTurn{Speaker: uncertainSpeakerIdentity()})
+	d := &nativeDialogue{}
+	app.runNativeIntentDialogue(ctx, newLLMClient(cfg), mgr, cfg, "打开灯", d)
+	if calls.Load() != 0 || d.pending != nil {
+		t.Fatalf("unowned operation was executed or left pending: calls=%d, pending=%+v", calls.Load(), d.pending)
+	}
+	select {
+	case message := <-app.voicePrompts:
+		if !message.waitForReply || !strings.Contains(message.text, "发起者") {
+			t.Fatalf("unowned confirmation response = %+v", message)
+		}
+	default:
+		t.Fatal("unowned confirmation response was not spoken")
 	}
 }

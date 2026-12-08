@@ -68,6 +68,11 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 		native   nativeDialogue
 	}
 	sessions := make(map[string]*session)
+	hasActivePending := func(cached *session, now time.Time) bool {
+		return cached.dialogue.pending != nil && now.Before(cached.dialogue.pending.expiresAt) ||
+			cached.native.pending != nil && now.Before(cached.native.pending.expiresAt) ||
+			cached.native.pendingForget && !cached.native.lastAt.IsZero() && now.Sub(cached.native.lastAt) <= dialogueIdleTimeout
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -112,6 +117,23 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 			turnCtx := context.WithValue(ctx, speakerTurnKey{}, speakerTurn{
 				Speaker: identity, RequestID: request.RequestID, Memory: memory,
 			})
+			if confirmationAttempt(text) {
+				now := time.Now()
+				blocked := false
+				for id, cached := range sessions {
+					if id != key && hasActivePending(cached, now) {
+						msg := "这项操作仍在等待发起者确认。请由刚才提出操作的人说“我确认执行刚才的操作”或“取消”。"
+						a.logFor(turnCtx, "intent", msg)
+						a.finishIntentFor(turnCtx, "", "", msg, nil)
+						a.requestSpokenReply(turnCtx, msg)
+						blocked = true
+						break
+					}
+				}
+				if blocked {
+					continue
+				}
+			}
 			a.discardQueuedQuestion(turnCtx)
 			d, native := &current.dialogue, &current.native
 			localCommand := cfg.IntentUsesRules() && firstMatchingRuleIsCommand(cfg.IntentRules, text)
@@ -226,6 +248,10 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 			d.add("assistant", "此前待确认的工具调用已取消，用户正在修改或重新提出请求。")
 		}
 	}
+	if d.pending == nil && explicitConfirmationWaiver(text) {
+		d.confirmationWaived = true
+		d.lastAt = time.Now()
+	}
 	// A clarification or correction continues the dialogue before trying keyword rules.
 	if len(d.messages) > 0 && cfg.IntentUsesLLM() && len(tools) > 0 {
 		a.setIntentSource("llm", "")
@@ -248,6 +274,7 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 			a.setIntentSource("rule", label)
 			a.log("intent", fmt.Sprintf("规则「%s」命中关键词「%s」", label, match.Keyword))
 			if match.Command != "" {
+				d.confirmationWaived = false
 				a.callIntentCommand(ctx, cfg, match)
 				return
 			}
@@ -261,12 +288,14 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 		if len(tools) == 0 && (cfg.IntentUsesLLM() || hasEnabledMCPServer(cfg) || matchesMCPRule(cfg.IntentRules, text)) {
 			msg := "没有发现可用的 MCP 工具，设备控制不可用，请检查服务器连接。"
 			a.log("intent", "没有可用的 MCP 工具")
+			d.confirmationWaived = false
 			a.finishIntentFor(ctx, "", "", msg, nil)
 			a.requestSpokenAnswer(ctx, msg)
 			return
 		}
 		if !cfg.IntentUsesLLM() {
 			a.log("intent", "没有匹配的规则")
+			d.confirmationWaived = false
 			a.finishIntentFor(ctx, "", "", "没有匹配的规则", nil)
 			return
 		}
@@ -284,13 +313,19 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 		d.addQuestion(text)
 	}
 	if binding, ok := mgr.Lookup(tool); ok && cfg.MCPAutoRun && !binding.info.ReadOnly {
-		a.requestToolConfirmation(ctx, d, binding.info, args, true)
-		return
+		if d.confirmationWaived {
+			d.confirmationWaived = false
+			a.logFor(ctx, "intent", "用户明确要求无需二次确认，继续执行本次操作")
+		} else {
+			a.requestToolConfirmation(ctx, cfg, d, binding.info, args, true)
+			return
+		}
 	}
 	if client != nil && cfg.IntentUsesLLM() && cfg.MCPAutoRun {
 		a.executeDialogueTool(ctx, client, mgr, cfg, d, tool, args)
 		return
 	}
+	d.confirmationWaived = false
 	a.callIntentTool(ctx, mgr, cfg, tool, args)
 }
 
@@ -367,6 +402,16 @@ func (a *App) callIntentTool(ctx context.Context, mgr *mcpManager, cfg Config, t
 		a.log("info", "已关闭自动执行，只记录计划")
 		a.finishIntentFor(ctx, display, argText, "未执行（自动执行已关闭）", nil)
 		a.requestSpokenAnswer(ctx, "自动执行已关闭，操作没有执行。")
+		return
+	}
+	switchCheck, err := a.preflightSwitchName(ctx, mgr, b, args, "")
+	if err != nil {
+		a.finishIntentFor(ctx, display, argText, "", err)
+		return
+	}
+	if switchCheck.Checked && !switchCheck.Matches {
+		name, _ := args["name"].(string)
+		a.finishIntentFor(ctx, display, argText, "", fmt.Errorf("开关名称 %q 不在 %s 返回的设备列表中，操作未执行", name, switchCheck.List.Name))
 		return
 	}
 

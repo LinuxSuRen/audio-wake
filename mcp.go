@@ -34,6 +34,13 @@ type mcpBinding struct {
 	info     ToolInfo
 }
 
+type switchNameCheck struct {
+	Checked bool
+	Matches bool
+	List    ToolInfo
+	Result  string
+}
+
 type mcpManager struct {
 	mu       sync.Mutex
 	sessions []*mcp.ClientSession
@@ -148,6 +155,119 @@ func (m *mcpManager) Lookup(name string) (mcpBinding, bool) {
 	defer m.mu.Unlock()
 	b, ok := m.bindings[name]
 	return b, ok
+}
+
+func (m *mcpManager) switchListTool(target mcpBinding) (mcpBinding, bool) {
+	if target.info.Original != "set_switch" {
+		return mcpBinding{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, tool := range m.tools {
+		if tool.Server == target.info.Server && tool.Original == "list_switches" {
+			binding, ok := m.bindings[tool.Name]
+			return binding, ok
+		}
+	}
+	return mcpBinding{}, false
+}
+
+func (a *App) preflightSwitchName(ctx context.Context, mgr *mcpManager, target mcpBinding, args map[string]any, userText string) (switchNameCheck, error) {
+	name, hasName := args["name"].(string)
+	if !hasName || strings.TrimSpace(name) == "" {
+		return switchNameCheck{}, nil
+	}
+	list, ok := mgr.switchListTool(target)
+	if !ok {
+		return switchNameCheck{}, nil
+	}
+	if !list.info.ReadOnly {
+		return switchNameCheck{}, fmt.Errorf("MCP 工具 %s 未声明只读，无法安全查询开关列表", list.info.Name)
+	}
+
+	a.mu.Lock()
+	a.intent.Phase = "calling"
+	a.mu.Unlock()
+	a.broadcast()
+	a.logFor(ctx, "intent", fmt.Sprintf("查询 %s 验证开关名称", list.info.Name))
+	result, isErr, err := mgr.Call(ctx, list.info.Name, map[string]any{})
+	if err != nil {
+		a.setIntentTools(mgr.Tools())
+		return switchNameCheck{}, fmt.Errorf("查询开关列表失败: %w", err)
+	}
+	if isErr {
+		return switchNameCheck{}, fmt.Errorf("查询开关列表失败: %s", clipText(result, 300))
+	}
+	a.logFor(ctx, "tool", fmt.Sprintf("%s 查询完成：%s", list.info.Name, clipText(result, 400)))
+	check := switchNameCheck{
+		Checked: true,
+		Matches: switchNameInList(result, name),
+		List:    list.info,
+		Result:  result,
+	}
+	if !check.Matches {
+		if listedName := switchNameInText(result, userText); listedName != "" {
+			args["name"] = listedName
+			check.Matches = true
+			a.logFor(ctx, "intent", fmt.Sprintf("根据开关列表将名称匹配为 %q", listedName))
+		}
+	}
+	return check, nil
+}
+
+func switchNameInList(result, name string) bool {
+	for _, listedName := range switchNamesInList(result) {
+		if listedName == name {
+			return true
+		}
+	}
+	return false
+}
+
+func switchNameInText(result, text string) string {
+	text = strings.ToLower(text)
+	var match string
+	for _, name := range switchNamesInList(result) {
+		if len([]rune(name)) < 2 || !strings.Contains(text, strings.ToLower(name)) {
+			continue
+		}
+		if len([]rune(name)) > len([]rune(match)) {
+			match = name
+		} else if len([]rune(name)) == len([]rune(match)) && name != match {
+			return ""
+		}
+	}
+	return match
+}
+
+func switchNamesInList(result string) []string {
+	var data any
+	if err := json.Unmarshal([]byte(result), &data); err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var names []string
+	var visit func(any)
+	visit = func(value any) {
+		switch value := value.(type) {
+		case []any:
+			for _, item := range value {
+				visit(item)
+			}
+		case map[string]any:
+			for key, item := range value {
+				if strings.EqualFold(key, "name") || strings.EqualFold(key, "alias") {
+					if listedName, ok := item.(string); ok && listedName != "" && !seen[listedName] {
+						seen[listedName] = true
+						names = append(names, listedName)
+					}
+				}
+				visit(item)
+			}
+		}
+	}
+	visit(data)
+	return names
 }
 
 // Call 调用工具，返回文本结果和服务器是否标记为错误。

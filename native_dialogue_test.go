@@ -99,9 +99,161 @@ func TestNativeDialogueConfirmsNonReadOnlyTool(t *testing.T) {
 	if !question.waitForReply {
 		t.Fatal("confirmation did not wait for reply")
 	}
-	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "确认执行", dialogue)
+	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "确认打开灯", dialogue)
 	if calls.Load() != 1 || app.state().Intent.LastResult != "灯已打开。" {
 		t.Fatalf("calls = %d, status = %+v", calls.Load(), app.state().Intent)
+	}
+}
+
+func TestNativeDialogueExplicitConfirmationWaiverAppliesOnlyToCurrentAction(t *testing.T) {
+	var calls atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "switch", InputSchema: map[string]any{
+		"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}, "required": []string{"name"},
+	}}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "已打开"}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+	var modelCalls atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch modelCalls.Add(1) {
+		case 1, 3:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"switch-call","type":"function","function":{"name":"panel__switch","arguments":"{\"name\":\"摄像头\"}"}}]}}]}`)
+		default:
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>摄像头已打开。</speak>"}}]}`)
+		}
+	}))
+	defer model.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode, cfg.LLMURL = intentModeLLM, model.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 2)
+	dialogue := &nativeDialogue{}
+	ctx := context.WithValue(context.Background(), speakerTurnKey{}, speakerTurn{
+		Speaker: speakerIdentity{ID: "owner", Name: "张三", Reliable: true},
+	})
+	client := newLLMClient(cfg)
+	app.runNativeIntentDialogue(ctx, client, mgr, cfg, "打开摄像头，不用确认", dialogue)
+	if calls.Load() != 1 || dialogue.pending != nil || dialogue.confirmationWaived {
+		t.Fatalf("explicit waiver did not execute exactly once: calls=%d, dialogue=%+v", calls.Load(), dialogue)
+	}
+	if answer := <-app.voicePrompts; answer.waitForReply {
+		t.Fatalf("explicit waiver still requested confirmation: %+v", answer)
+	}
+
+	app.runNativeIntentDialogue(ctx, client, mgr, cfg, "打开摄像头", dialogue)
+	if calls.Load() != 1 || dialogue.pending == nil {
+		t.Fatalf("confirmation waiver leaked to a later action: calls=%d, pending=%+v", calls.Load(), dialogue.pending)
+	}
+	if question := <-app.voicePrompts; !question.waitForReply || !strings.Contains(question.text, "确认执行") {
+		t.Fatalf("later action should require confirmation: %+v", question)
+	}
+}
+
+func TestNativeDialogueLooksUpSwitchNameBeforeExecution(t *testing.T) {
+	var listCalls, switchCalls, modelCalls atomic.Int32
+	switchNames := make(chan string, 1)
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+	}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		listCalls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"摄像头","pin":17}]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{Name: "set_switch", InputSchema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+			"on":   map[string]any{"type": "boolean"},
+		},
+		"required": []string{"name", "on"},
+	}}, func(_ context.Context, _ *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
+		switchCalls.Add(1)
+		switchNames <- args["name"].(string)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "已打开摄像头"}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch modelCalls.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"wrong-name","type":"function","function":{"name":"panel__set_switch","arguments":"{\"name\":\"摄像头开关\",\"on\":true}"}}]}}]}`)
+		default:
+			var request struct {
+				Messages []struct {
+					Role      string `json:"role"`
+					ToolCalls []struct {
+						Function struct {
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"messages"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+			}
+			foundCorrectedCall := false
+			for _, message := range request.Messages {
+				for _, toolCall := range message.ToolCalls {
+					var args map[string]any
+					if json.Unmarshal([]byte(toolCall.Function.Arguments), &args) == nil && args["name"] == "摄像头" {
+						foundCorrectedCall = true
+					}
+				}
+			}
+			if !foundCorrectedCall {
+				t.Error("model history did not use the alias from list_switches")
+			}
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>摄像头已打开。</speak>"}}]}`)
+		}
+	}))
+	defer model.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode, cfg.LLMURL = intentModeLLM, model.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 1)
+	d := &nativeDialogue{}
+	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "打开我的摄像头，不用确认", d)
+	if got := modelCalls.Load(); got != 2 {
+		t.Fatalf("model calls = %d, want 2", got)
+	}
+	if got := listCalls.Load(); got != 2 {
+		t.Fatalf("switch-list calls = %d, want 2 (lookup before planning and execution)", got)
+	}
+	if got := switchCalls.Load(); got != 1 {
+		t.Fatalf("switch calls = %d, want 1", got)
+	}
+	if got := <-switchNames; got != "摄像头" {
+		t.Fatalf("switch name = %q, want listed name 摄像头", got)
+	}
+	if d.confirmationWaived || d.pending != nil {
+		t.Fatalf("confirmation waiver or pending call leaked: %+v", d)
+	}
+	if answer := <-app.voicePrompts; answer.waitForReply {
+		t.Fatalf("explicit waiver still requested confirmation: %+v", answer)
 	}
 }
 

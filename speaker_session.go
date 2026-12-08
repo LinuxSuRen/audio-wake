@@ -33,6 +33,21 @@ func turnFromContext(ctx context.Context) speakerTurn {
 	return turn
 }
 
+func confirmationOwnerKnown(ctx context.Context, cfg Config) bool {
+	if !cfg.SpeakerEnabled {
+		return true
+	}
+	turn, scoped := ctx.Value(speakerTurnKey{}).(speakerTurn)
+	return !scoped || turn.Speaker.Reliable && turn.Speaker.ID != ""
+}
+
+func (a *App) rejectUnownedConfirmation(ctx context.Context) {
+	msg := "这项操作需要由发起者确认，但我无法将本次请求与发起者对应起来，因此没有执行。请由发起者完整地重新提出请求。"
+	a.logFor(ctx, "intent", msg)
+	a.finishIntentFor(ctx, "", "", msg, nil)
+	a.requestSpokenReply(ctx, msg)
+}
+
 func speakerPrompt(ctx context.Context) string {
 	speaker := turnFromContext(ctx).Speaker
 	if !speaker.Reliable || speaker.ID == "" {
