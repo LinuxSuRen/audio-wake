@@ -456,8 +456,8 @@ func TestRunIntentNoMatchShowsAvailableMCPTools(t *testing.T) {
 	app.runIntent(context.Background(), newLLMClient(cfg), mgr, cfg, "你能干什么")
 
 	got := app.state().Intent
-	if !strings.Contains(request, "panel__status") {
-		t.Fatalf("LLM request did not include the MCP tool: %s", request)
+	if !strings.Contains(request, "search_tools") || !strings.Contains(request, "inspect_tool") || strings.Contains(request, "panel__status") {
+		t.Fatalf("LLM request did not use progressive tool discovery: %s", request)
 	}
 	if !strings.Contains(got.LastResult, "panel__status（查询面板状态）") {
 		t.Fatalf("LastResult = %q", got.LastResult)

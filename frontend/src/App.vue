@@ -523,11 +523,11 @@ onBeforeUnmount(() => {
               <label>模型名称<input v-model="config.llmModel" list="models" spellcheck="false" placeholder="选择或输入模型名称"><datalist id="models"><option v-for="model in models" :key="model" :value="model"></option></datalist></label>
               <label>API Key（在线服务）<input v-model="config.llmApiKey" type="password" autocomplete="off" placeholder="本地服务留空" @input="modelInput('key')" @change="modelChanged('key')"></label>
               <label>超时<span class="input-unit"><input v-model.number="config.llmTimeoutSec" type="number" min="1" max="120"><em>秒</em></span></label>
-              <label>工具总上限（全部服务）<input v-model.number="config.llmMaxTools" type="number" min="1" max="64"></label>
+              <label>单次搜索返回数<input v-model.number="config.llmMaxTools" type="number" min="1" max="64"></label>
               <label>单次对话步骤上限<input v-model.number="config.llmMaxSteps" type="number" min="1" max="600"></label>
               <label>模型上下文窗口（tokens）<input v-model.number="config.llmContextTokens" type="number" min="2048" max="1048576"></label>
             </fieldset>
-            <p class="hint">默认最多 60 步，不是最多聊 60 轮。按配置窗口保守估算输入并压缩，包含工具定义和输出预留；不是精确 tokenizer 计数，请按实际模型窗口设置。压缩不重置步骤上限。</p>
+            <p class="hint">工具目录不受此数值限制；模型按需搜索，结果只包含名称和简述，检查后才会提供单个工具的完整 schema。默认最多 60 步，不是最多聊 60 轮。按配置窗口保守估算输入并压缩，包含工具定义和输出预留；不是精确 tokenizer 计数，请按实际模型窗口设置。</p>
             <div class="semantic-actions"><button class="ghost" :disabled="locked" @click="loadModels">获取模型列表</button><button class="ghost" :disabled="locked || busyAction" @click="testModel">测试连接</button></div><p class="hint" role="status">{{ modelsStatus }}</p>
             <div class="raw-keywords"><div class="raw-head">意图规则（JSON）</div><textarea v-model="rules" :disabled="locked" rows="8" spellcheck="false" @input="rulesDirty = true"></textarea><p class="hint">规则按顺序匹配关键词；args 支持 {text}、{rest}、{keyword}。本地命令只能由规则触发。</p></div>
           </section>
@@ -538,7 +538,7 @@ onBeforeUnmount(() => {
             <div class="raw-keywords"><div class="raw-head">推荐服务</div>
               <p v-if="recommendationsError" class="hint">{{ recommendationsError }} <button class="ghost" @click="loadRecommendations">重试</button></p>
               <div v-for="item in recommendations" :key="item.id" class="tool-item"><strong>{{ item.title }}</strong><code>{{ item.package }}</code><span>{{ item.description }}</span><button class="secondary small" :disabled="mcpLocked || busyAction || recommendationAdded(item)" @click="addRecommendedServer(item)">{{ recommendationAdded(item) ? "已添加" : "添加此服务" }}</button></div>
-              <p class="hint">点击只添加配置草稿，不会立即安装或启动。保存后，监听中说“重新加载 MCP 工具”才会连接；停止监听时可测试连接。可同时添加多个服务，工具总数受「工具总上限」限制。</p>
+              <p class="hint">点击只添加配置草稿，不会立即安装或启动。保存后，监听中说“重新加载 MCP 工具”才会连接；停止监听时可测试连接。所有工具会进入本地目录，模型每次只搜索、检查和调用当前任务需要的工具。</p>
             </div>
             <label class="switch-row"><input v-model="config.mcpAutoRun" :disabled="mcpLocked" type="checkbox" @change="serversDirty = true">识别后自动执行工具/命令</label>
             <div class="raw-keywords"><div class="raw-head"><span>服务器</span><button class="secondary small" :disabled="locked || busyAction" @click="action('/api/mcp/refresh', d => d.message)">测试连接</button></div>

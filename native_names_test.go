@@ -22,7 +22,7 @@ func TestNativeChatAliasesNonASCIIAndLongToolNames(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
 		}
-		if len(req.Tools) != 3 || req.Tools[1].Function.Name != "audio_wake_tool_0" || req.Tools[2].Function.Name != "audio_wake_tool_1" {
+		if len(req.Tools) != 5 || req.Tools[3].Function.Name != "audio_wake_tool_0" || req.Tools[4].Function.Name != "audio_wake_tool_1" {
 			t.Errorf("tool definitions = %+v", req.Tools)
 		}
 		fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"id","type":"function","function":{"name":"audio_wake_tool_0","arguments":"{}"}}]}}]}`)

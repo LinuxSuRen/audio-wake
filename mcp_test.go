@@ -44,8 +44,12 @@ func TestMultipleMCPServersDiscoverAndRouteSameNamedTools(t *testing.T) {
 	}
 	cfg.LLMMaxTools = 1
 	report = manager.Connect(context.Background(), cfg)
-	if report.Servers != 2 || report.Tools != 1 || !strings.Contains(strings.Join(report.Warnings, " "), "工具上限") {
-		t.Fatalf("global tool cap = %+v", report)
+	if report.Servers != 2 || report.Tools != 2 || len(report.Warnings) != 0 {
+		t.Fatalf("catalog discovery = %+v", report)
+	}
+	page, selected, err := manager.searchTools("ping", 0, cfg.LLMMaxTools)
+	if err != nil || len(page.Results) != 1 || !page.HasMore || len(selected) != 1 {
+		t.Fatalf("bounded search = %+v, selected=%d, error=%v", page, len(selected), err)
 	}
 }
 
@@ -71,6 +75,30 @@ func TestMCPMemoryRecommendation(t *testing.T) {
 	cfg.MCPServers = []MCPServerConfig{server}
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSwitchDevicesMatchingTextReturnsAmbiguousBestMatches(t *testing.T) {
+	result := `{"switches":[
+		{"name":"camera-left","alias":"摄像头左"},
+		{"name":"camera-right","alias":"摄像头右"}
+	]}`
+	matches := switchDevicesMatchingText(result, "打开摄像头")
+	if got := switchDeviceNames(matches); strings.Join(got, ",") != "摄像头右,摄像头左" {
+		t.Fatalf("ambiguous candidates = %v, want both matching aliases", got)
+	}
+
+	if got := switchNameInText(result, "打开摄像头"); got != "" {
+		t.Fatalf("ambiguous text resolved to %q instead of asking the user", got)
+	}
+}
+
+func TestPreflightSwitchNameRequiresDeviceList(t *testing.T) {
+	app := newApp(defaultConfig(), "")
+	target := mcpBinding{info: ToolInfo{Name: "panel__get_switch", Original: "get_switch"}}
+	_, err := app.preflightSwitchName(context.Background(), newMCPManager(), target, map[string]any{"name": "摄像头"}, "打开摄像头")
+	if err == nil || !strings.Contains(err.Error(), "list_switches") {
+		t.Fatalf("preflight error = %v, want missing-list error", err)
 	}
 }
 

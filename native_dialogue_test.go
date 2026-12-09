@@ -56,7 +56,14 @@ func TestNativeDialogueConfirmsNonReadOnlyTool(t *testing.T) {
 	modelCalls := 0
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		modelCalls++
-		if modelCalls == 1 {
+		switch modelCalls {
+		case 1:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-1","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"switch\"}"}}]}}]}`)
+			return
+		case 2:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-1","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__switch\"}"}}]}}]}`)
+			return
+		case 3:
 			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"call-1","type":"function","function":{"name":"panel__switch","arguments":"{\"name\":\"灯\"}"}}]}}]}`)
 			return
 		}
@@ -119,7 +126,11 @@ func TestNativeDialogueExplicitConfirmationWaiverAppliesOnlyToCurrentAction(t *t
 	var modelCalls atomic.Int32
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		switch modelCalls.Add(1) {
-		case 1, 3:
+		case 1, 5:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-switch","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"switch\"}"}}]}}]}`)
+		case 2, 6:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-switch","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__switch\"}"}}]}}]}`)
+		case 3, 7:
 			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"switch-call","type":"function","function":{"name":"panel__switch","arguments":"{\"name\":\"摄像头\"}"}}]}}]}`)
 		default:
 			fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>摄像头已打开。</speak>"}}]}`)
@@ -191,7 +202,14 @@ func TestNativeDialogueLooksUpSwitchNameBeforeExecution(t *testing.T) {
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch modelCalls.Add(1) {
 		case 1:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-switches","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"switch\"}"}}]}}]}`)
+			return
+		case 2:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-switch","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__set_switch\"}"}}]}}]}`)
+			return
+		case 3:
 			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"wrong-name","type":"function","function":{"name":"panel__set_switch","arguments":"{\"name\":\"摄像头开关\",\"on\":true}"}}]}}]}`)
+			return
 		default:
 			var request struct {
 				Messages []struct {
@@ -237,8 +255,8 @@ func TestNativeDialogueLooksUpSwitchNameBeforeExecution(t *testing.T) {
 	app.voicePrompts = make(chan spokenMessage, 1)
 	d := &nativeDialogue{}
 	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "打开我的摄像头，不用确认", d)
-	if got := modelCalls.Load(); got != 2 {
-		t.Fatalf("model calls = %d, want 2", got)
+	if got := modelCalls.Load(); got != 4 {
+		t.Fatalf("model calls = %d, want 4", got)
 	}
 	if got := listCalls.Load(); got != 2 {
 		t.Fatalf("switch-list calls = %d, want 2 (lookup before planning and execution)", got)
@@ -254,6 +272,171 @@ func TestNativeDialogueLooksUpSwitchNameBeforeExecution(t *testing.T) {
 	}
 	if answer := <-app.voicePrompts; answer.waitForReply {
 		t.Fatalf("explicit waiver still requested confirmation: %+v", answer)
+	}
+}
+
+func TestNativeDialogueLooksUpSwitchNameBeforeGettingState(t *testing.T) {
+	var listCalls, getCalls, modelCalls atomic.Int32
+	switchNames := make(chan string, 1)
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+	}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		listCalls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"camera-1","alias":"摄像头"}]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_switch",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string"},
+			},
+			"required": []string{"name"},
+		},
+	}, func(_ context.Context, _ *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
+		getCalls.Add(1)
+		switchNames <- args["name"].(string)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "摄像头已打开"}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch modelCalls.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-switches","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"switch\"}"}}]}}]}`)
+		case 2:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-switch","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__get_switch\"}"}}]}}]}`)
+		case 3:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"guessed-name","type":"function","function":{"name":"panel__get_switch","arguments":"{\"name\":\"摄像头开关\"}"}}]}}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>摄像头已经打开。</speak>"}}]}`)
+	}))
+	defer model.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode, cfg.LLMURL = intentModeLLM, model.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 1)
+	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "打开我的摄像头", &nativeDialogue{})
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("list_switches calls = %d, want 1 before get_switch", got)
+	}
+	if got := getCalls.Load(); got != 1 {
+		t.Fatalf("get_switch calls = %d, want 1", got)
+	}
+	if got := <-switchNames; got != "摄像头" {
+		t.Fatalf("get_switch name = %q, want listed alias 摄像头", got)
+	}
+	if got := modelCalls.Load(); got != 4 {
+		t.Fatalf("model calls = %d, want 4", got)
+	}
+}
+
+func TestNativeDialogueClarifiesAmbiguousSwitchNameBeforeGettingState(t *testing.T) {
+	var listCalls, getCalls, modelCalls atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
+	}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		listCalls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[
+			{"name":"camera-left","alias":"摄像头左"},
+			{"name":"camera-right","alias":"摄像头右"}
+		]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_switch",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string"},
+			},
+			"required": []string{"name"},
+		},
+	}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		getCalls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "开关状态"}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch modelCalls.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-switches","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"switch\"}"}}]}}]}`)
+		case 2:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-switch","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__get_switch\"}"}}]}}]}`)
+		case 3:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"guessed-name","type":"function","function":{"name":"panel__get_switch","arguments":"{\"name\":\"摄像头左\"}"}}]}}]}`)
+		case 4:
+			var request struct {
+				Messages []nativeMessage `json:"messages"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+			}
+			foundCandidates := false
+			for _, message := range request.Messages {
+				if message.Role == "system" && strings.Contains(message.Content, "摄像头左") && strings.Contains(message.Content, "摄像头右") {
+					foundCandidates = true
+				}
+			}
+			if !foundCandidates {
+				t.Error("model was not told to clarify between both listed devices")
+			}
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"clarify","type":"function","function":{"name":"audio_wake_clarify","arguments":"{}"}}]}}]}`)
+		default:
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>你指的是左边还是右边的摄像头？</speak>"}}]}`)
+		}
+	}))
+	defer model.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode, cfg.LLMURL = intentModeLLM, model.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 1)
+	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "打开摄像头", &nativeDialogue{})
+	if got := getCalls.Load(); got != 0 {
+		t.Fatalf("get_switch calls = %d, want no call for an ambiguous device", got)
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("list_switches calls = %d, want 1", got)
+	}
+	if got := modelCalls.Load(); got != 5 {
+		t.Fatalf("model calls = %d, want 5", got)
+	}
+	select {
+	case question := <-app.voicePrompts:
+		if !question.waitForReply || question.text != "你指的是左边还是右边的摄像头？" {
+			t.Fatalf("clarification = %+v", question)
+		}
+	default:
+		t.Fatal("clarification was not queued for speech")
 	}
 }
 
@@ -286,19 +469,35 @@ func TestMemoryToolConfirmationDoesNotSpeakTechnicalDetails(t *testing.T) {
 			})
 			mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 			defer mcpHTTP.Close()
+			var modelCalls atomic.Int32
 			model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				message := map[string]any{"content": "<speak>已经记下了。</speak>"}
 				if mode == "legacy" {
 					content := `{"action":"reply","text":"已经记下了。"}`
-					if calls.Load() == 0 {
+					switch modelCalls.Add(1) {
+					case 1:
+						content = `{"action":"tool","tool":"search_tools","arguments":{"query":"memory"}}`
+					case 2:
+						content = `{"action":"tool","tool":"inspect_tool","arguments":{"name":"memory__create_entities"}}`
+					case 3:
 						content = fmt.Sprintf(`{"action":"tool","tool":"memory__create_entities","arguments":%s}`, raw)
 					}
 					message["content"] = content
-				} else if calls.Load() == 0 {
-					message = map[string]any{"tool_calls": []any{map[string]any{
-						"id": "memory-call", "type": "function",
-						"function": map[string]any{"name": "memory__create_entities", "arguments": string(raw)},
-					}}}
+				} else if mode == "native" {
+					call := func(id, name, arguments string) map[string]any {
+						return map[string]any{"tool_calls": []any{map[string]any{
+							"id": id, "type": "function",
+							"function": map[string]any{"name": name, "arguments": arguments},
+						}}}
+					}
+					switch modelCalls.Add(1) {
+					case 1:
+						message = call("search-memory", "search_tools", `{"query":"memory"}`)
+					case 2:
+						message = call("inspect-memory", "inspect_tool", `{"name":"memory__create_entities"}`)
+					case 3:
+						message = call("memory-call", "memory__create_entities", string(raw))
+					}
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": message}}})
 			}))

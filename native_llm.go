@@ -55,7 +55,7 @@ func (c *llmClient) nativeChat(ctx context.Context, messages []nativeMessage, to
 	if err := validateNativeToolPairs(messages); err != nil {
 		return nativeMessage{}, err
 	}
-	definitions := make([]any, 0, len(tools)+1)
+	definitions := make([]any, 0, len(tools)+3)
 	definitions = append(definitions, map[string]any{
 		"type": "function",
 		"function": map[string]any{
@@ -64,6 +64,14 @@ func (c *llmClient) nativeChat(ctx context.Context, messages []nativeMessage, to
 			"parameters":  map[string]any{"type": "object", "properties": map[string]any{}, "additionalProperties": false},
 		},
 	})
+	for _, tool := range discoveryToolInfos() {
+		definitions = append(definitions, map[string]any{
+			"type": "function",
+			"function": map[string]any{
+				"name": tool.Name, "description": tool.Description, "parameters": tool.InputSchema,
+			},
+		})
+	}
 	names := make(map[string]string, len(tools))
 	for i, tool := range tools {
 		name := nativeToolName(tool.Name, i)
@@ -117,8 +125,13 @@ func (c *llmClient) nativeChat(ctx context.Context, messages []nativeMessage, to
 		delete(request, "parallel_tool_calls")
 		out, err = c.doNativeChat(ctx, request)
 	}
-	if err == nil && len(out.ToolCalls) == 1 && out.ToolCalls[0].Function.Name != "audio_wake_clarify" {
+	if err == nil && len(out.ToolCalls) == 1 {
 		call := &out.ToolCalls[0]
+		if call.Function.Name == "audio_wake_clarify" ||
+			call.Function.Name == searchToolsName || call.Function.Name == inspectToolName {
+			call.Original = call.Function.Name
+			return out, nil
+		}
 		original, ok := names[call.Function.Name]
 		if !ok {
 			return nativeMessage{}, fmt.Errorf("模型选择了不存在的工具 %s", call.Function.Name)

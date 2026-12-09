@@ -164,11 +164,16 @@ func TestVoiceMCPReloadWaitsForPendingToolConfirmation(t *testing.T) {
 	}()
 	var modelCalls atomic.Int32
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if modelCalls.Add(1) == 1 {
+		switch modelCalls.Add(1) {
+		case 1:
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-switch","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"switch\"}"}}]}}]}`)
+		case 2:
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-switch","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__switch\"}"}}]}}]}`)
+		case 3:
 			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"switch-call","type":"function","function":{"name":"panel__switch","arguments":"{\"name\":\"灯\"}"}}]}}]}`)
-			return
+		default:
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>灯已打开。</speak>"}}]}`)
 		}
-		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>灯已打开。</speak>"}}]}`)
 	}))
 	defer model.Close()
 

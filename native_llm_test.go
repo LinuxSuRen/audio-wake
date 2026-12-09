@@ -81,10 +81,21 @@ func TestNativeChatShrinksOutputReservationBeforeRejectingInput(t *testing.T) {
 func TestNativeChatUsesToolsAndPreservesCall(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
-			Tools []json.RawMessage `json:"tools"`
+			Tools []struct {
+				Function struct {
+					Name string `json:"name"`
+				} `json:"function"`
+			} `json:"tools"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Tools) != 2 {
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Tools) != 4 {
 			t.Errorf("tools = %d, error = %v", len(request.Tools), err)
+		}
+		names := make(map[string]bool)
+		for _, tool := range request.Tools {
+			names[tool.Function.Name] = true
+		}
+		if !names["search_tools"] || !names["inspect_tool"] || !names["server__tool"] {
+			t.Errorf("tools = %+v, missing discovery or inspected function", request.Tools)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-1","type":"function","function":{"name":"server__tool","arguments":"{}"}}]}}]}`))

@@ -214,18 +214,23 @@ func TestSpeakerCannotConfirmAnotherSpeakersTool(t *testing.T) {
 	mcpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return panel }, nil))
 	defer mcpServer.Close()
 	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		modelRequests.Add(1)
+		switch modelRequests.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-set","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"set\"}"}}]}}]}`)
+			return
+		case 2:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-set","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__set\"}"}}]}}]}`)
+			return
+		case 3:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"set-1","type":"function","function":{"name":"panel__set","arguments":"{}"}}]}}]}`)
+			return
+		}
 		var request struct {
 			Messages []nativeMessage `json:"messages"`
 		}
 
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
-		}
-		last := request.Messages[len(request.Messages)-1]
-		if last.Role == "user" && last.Content == "张三开灯" {
-			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"set-1","type":"function","function":{"name":"panel__set","arguments":"{}"}}]}}]}`)
-			return
 		}
 		fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>已完成。</speak>"}}]}`)
 	}))
@@ -265,7 +270,7 @@ func TestSpeakerCannotConfirmAnotherSpeakersTool(t *testing.T) {
 			t.Fatalf("pending operation details leaked to another speaker: %q", answer.text)
 		}
 	}
-	if modelRequests.Load() != 1 {
+	if modelRequests.Load() != 3 {
 		t.Fatalf("foreign confirmations were sent to the model: requests=%d", modelRequests.Load())
 	}
 	if calls.Load() != 0 {
@@ -286,8 +291,18 @@ func TestUnknownSpeakerCannotStartUnownedToolConfirmation(t *testing.T) {
 	})
 	mcpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return panel }, nil))
 	defer mcpServer.Close()
+	var modelCalls atomic.Int32
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"set-1","type":"function","function":{"name":"panel__set","arguments":"{}"}}]}}]}`)
+		switch modelCalls.Add(1) {
+		case 1:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-set","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"set\"}"}}]}}]}`)
+		case 2:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-set","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__set\"}"}}]}}]}`)
+		case 3:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"set-1","type":"function","function":{"name":"panel__set","arguments":"{}"}}]}}]}`)
+		default:
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>已完成。</speak>"}}]}`)
+		}
 	}))
 	defer model.Close()
 
