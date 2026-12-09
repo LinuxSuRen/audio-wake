@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gordonklaus/portaudio"
@@ -316,6 +317,11 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 		defer speakers.Close()
 	}
 
+	// 语音识别错别字纠错：仅在启用大模型意图时启用，失败时自动跳过。
+	var corrector *llmClient
+	if c.IntentUsesLLM() && strings.TrimSpace(c.LLMURL) != "" {
+		corrector = newLLMClient(c)
+	}
 	frames := make(chan []int16, 256)
 	// 用回调模式采集：主循环播放提示音或识别时也不会漏读，
 	// 回调里只做拷贝和非阻塞入队，避免阻塞音频线程。
@@ -507,9 +513,25 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 								identity.Name = name
 							}
 						}
-						request := newIntentRequest(text, identity)
-						a.logFor(context.WithValue(ctx, speakerTurnKey{}, speakerTurn{Speaker: identity, RequestID: request.RequestID}), "speech", text)
-						a.dispatchIntent(request)
+						if speakers != nil && speakerTrainingCommand(text) {
+							// 声纹训练：训练期间独占音频帧，结束后由下方收尾逻辑回到唤醒监听。
+							a.log("wake", "进入声纹训练")
+							if err := runSpeakerTraining(ctx, c, a, synth, frames, speakers, rec, identity); err != nil {
+								if ctx.Err() == nil {
+									a.log("error", fmt.Sprintf("声纹训练失败：%v", err))
+								}
+							}
+						} else {
+							if corrector != nil {
+								if corrected := a.correctSpeechText(ctx, corrector, text); corrected != text {
+									a.log("info", fmt.Sprintf("语音纠错：%s → %s", clipText(text, 60), clipText(corrected, 60)))
+									text = corrected
+								}
+							}
+							request := newIntentRequest(text, identity)
+							a.logFor(context.WithValue(ctx, speakerTurnKey{}, speakerTurn{Speaker: identity, RequestID: request.RequestID}), "speech", text)
+							a.dispatchIntent(request)
+						}
 					} else {
 						a.log("info", "没有识别到内容")
 					}

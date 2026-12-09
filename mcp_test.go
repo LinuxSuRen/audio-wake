@@ -239,3 +239,135 @@ func TestSwitchNameCheckMessageListsAvailableNames(t *testing.T) {
 		t.Fatalf("message = %q, want parsed candidate names listed", msg)
 	}
 }
+
+func newTwoCameraSwitchManager(t *testing.T) *mcpManager {
+	t.Helper()
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"alias":"摄像头前"},{"alias":"摄像头后"},{"alias":"走廊灯"}]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "set_switch",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"name": map[string]any{"type": "string"}, "on": map[string]any{"type": "boolean"}},
+			"required":   []string{"on"},
+		},
+	}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{}, nil, nil
+	})
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	t.Cleanup(httpServer.Close)
+	cfg := defaultConfig()
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: httpServer.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	t.Cleanup(func() { mgr.Close() })
+	return mgr
+}
+
+func TestWantsAllDevices(t *testing.T) {
+	for text, want := range map[string]bool{
+		"打开所有摄像头":  true,
+		"把摄像头全部关掉": true,
+		"摄像头都打开":   true,
+		"打开摄像头":    false,
+		"关闭走廊灯":    false,
+		"":         false,
+		"确认":       false,
+	} {
+		if got := wantsAllDevices(text); got != want {
+			t.Errorf("wantsAllDevices(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+func TestPreflightAllowsAllDevicesWithExactName(t *testing.T) {
+	mgr := newTwoCameraSwitchManager(t)
+	app := newApp(defaultConfig(), "")
+	binding, ok := mgr.Lookup("panel__set_switch")
+	if !ok {
+		t.Fatal("set_switch binding not found")
+	}
+
+	args := map[string]any{"name": "摄像头前", "on": true}
+	check, err := app.preflightSwitchName(context.Background(), mgr, binding, args, "打开所有摄像头")
+	if err != nil {
+		t.Fatalf("preflight error: %v", err)
+	}
+	if !check.Checked || !check.Matches || check.Ambiguous {
+		t.Fatalf("exact name under all-marker: check = %+v, want allowed", check)
+	}
+	if got, want := strings.Join(check.All, ","), "摄像头前,摄像头后"; got != want {
+		t.Fatalf("All = %v, want %v", got, want)
+	}
+	if got := args["name"]; got != "摄像头前" {
+		t.Fatalf("name = %v, want unchanged exact name", got)
+	}
+}
+
+func TestPreflightAllDevicesMessageInstructsPerDeviceCalls(t *testing.T) {
+	mgr := newTwoCameraSwitchManager(t)
+	app := newApp(defaultConfig(), "")
+	binding, _ := mgr.Lookup("panel__set_switch")
+
+	args := map[string]any{"name": "摄像头", "on": true}
+	check, err := app.preflightSwitchName(context.Background(), mgr, binding, args, "打开所有摄像头")
+	if err != nil {
+		t.Fatalf("preflight error: %v", err)
+	}
+	if check.Checked && (check.Matches || check.Ambiguous) {
+		t.Fatalf("fuzzy name under all-marker: check = %+v, want blocked without ambiguity", check)
+	}
+	msg := switchNameCheckMessage("摄像头", check)
+	if !strings.Contains(msg, "摄像头前、摄像头后") || !strings.Contains(msg, "分别调用一次") {
+		t.Fatalf("message = %q, want per-device instruction with all candidates", msg)
+	}
+}
+
+func TestPreflightKeepsAmbiguityWithoutAllMarker(t *testing.T) {
+	mgr := newTwoCameraSwitchManager(t)
+	app := newApp(defaultConfig(), "")
+	binding, _ := mgr.Lookup("panel__set_switch")
+
+	for _, tc := range []struct{ name, userText string }{
+		{"摄像头前", "打开摄像头"},
+		{"摄像头", "打开摄像头"},
+	} {
+		args := map[string]any{"name": tc.name, "on": true}
+		check, err := app.preflightSwitchName(context.Background(), mgr, binding, args, tc.userText)
+		if err != nil {
+			t.Fatalf("preflight error: %v", err)
+		}
+		if check.Checked && (check.Matches || !check.Ambiguous || len(check.All) > 0) {
+			t.Fatalf("name=%q user=%q: check = %+v, want ambiguous clarification", tc.name, tc.userText, check)
+		}
+	}
+}
+
+func TestPreflightAcceptsOrdinalReplyWithExactName(t *testing.T) {
+	mgr := newTwoCameraSwitchManager(t)
+	app := newApp(defaultConfig(), "")
+	binding, ok := mgr.Lookup("panel__set_switch")
+	if !ok {
+		t.Fatal("set_switch binding not found")
+	}
+	// 用户用序号回答澄清问题，话术本身不含设备名；
+	// 模型按序号映射出的精确名称必须被放行。
+	args := map[string]any{"name": "摄像头后", "on": true}
+	check, err := app.preflightSwitchName(context.Background(), mgr, binding, args, "第二个")
+	if err != nil {
+		t.Fatalf("preflight error: %v", err)
+	}
+	if !check.Checked || !check.Matches || check.Ambiguous || len(check.All) > 0 {
+		t.Fatalf("ordinal reply: check = %+v, want allowed via model-provided exact name", check)
+	}
+	if got := args["name"]; got != "摄像头后" {
+		t.Fatalf("name = %v, want 摄像头后", got)
+	}
+}

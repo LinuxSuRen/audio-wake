@@ -41,8 +41,11 @@ type switchNameCheck struct {
 	Matches    bool
 	Ambiguous  bool
 	Candidates []string
-	List       ToolInfo
-	Result     string
+	// All 非空表示用户要求操作全部匹配设备（如“打开所有摄像头”），
+	// 值为全部匹配的设备名；此时 Ambiguous 必须为 false。
+	All    []string
+	List   ToolInfo
+	Result string
 }
 
 type switchDevice struct {
@@ -235,6 +238,15 @@ func (a *App) preflightSwitchName(ctx context.Context, mgr *mcpManager, target m
 		matches = switchDevicesMatchingText(result, name)
 	}
 	if len(matches) > 1 {
+		if wantsAllDevices(userText) {
+			// 用户要求操作所有匹配设备（“打开所有摄像头”）：
+			// 模型给出精确名称时放行本次调用，由模型对每个设备分别调用一次；
+			// 名称不精确时通过提示让模型逐台执行，不再强制二选一。
+			check.Ambiguous = false
+			check.All = switchDeviceNames(matches)
+			check.Matches = switchNameInList(result, name)
+			return check, nil
+		}
 		check.Matches = false
 		check.Ambiguous = true
 		check.Candidates = switchDeviceNames(matches)
@@ -322,6 +334,20 @@ func switchDevicesInList(result string) []switchDevice {
 	return devices
 }
 
+// wantsAllDevices 判断用户话术是否要求操作全部匹配的设备，
+// 例如“打开所有摄像头”“把摄像头全部关掉”。
+// “都”存在“成都”之类的误报可能，但设备名包含这类词的概率很低，
+// 且仍要求话术与设备名存在实际重叠才会影响结果。
+func wantsAllDevices(text string) bool {
+	normalized := normalizeIntentText(text)
+	for _, marker := range []string{"所有", "全部", "都"} {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func switchDevicesMatchingText(result, text string) []switchDevice {
 	query := normalizeIntentText(text)
 	bestScore := 0
@@ -390,6 +416,9 @@ func longestCommonRuneSubstring(left, right string) int {
 
 func switchNameCheckMessage(name string, check switchNameCheck) string {
 	available := switchNamesInList(check.Result)
+	if len(check.All) > 0 {
+		return fmt.Sprintf("用户要求控制所有匹配的设备：%s。请对其中每个设备分别调用一次工具（每次的 name 使用该设备的精确名称），不要只操作其中一个，也不要再向用户询问选择哪一个。", strings.Join(check.All, "、"))
+	}
 	if check.Ambiguous {
 		return fmt.Sprintf("系统已查询设备列表，用户描述同时匹配多个设备：%s。暂未执行操作。必须先让用户从候选中选择一个，不得自行决定或调用设备工具。", strings.Join(check.Candidates, "、"))
 	}

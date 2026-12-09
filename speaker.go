@@ -27,7 +27,7 @@ const (
 	defaultSpeakerMinSpeechMS    = 2000
 	speakerSampleRate            = 16000
 	speakerFrameSamples          = speakerSampleRate / 50
-	maxSpeakerTemplates          = 5
+	maxSpeakerTemplates          = 12
 	maxSpeakerAudioSamples       = speakerSampleRate * 120
 	speakerStoreVersion          = 1
 )
@@ -171,27 +171,58 @@ func (r *speakerRecognizer) Identify(samples []float32) (speakerIdentity, error)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	embedding, err := r.extractEmbeddingLocked(activeSamples)
+	if err != nil {
+		if errors.Is(err, errSpeakerSampleQuality) {
+			// 质量不足时按不确定处理，不能让引擎因此退出。
+			return unknown, nil
+		}
+		return unknown, err
+	}
+	return r.identifyEmbedding(embedding)
+}
+
+// errSpeakerSampleQuality 表示录音未通过质量门（太短、削波或无人声）。
+var errSpeakerSampleQuality = errors.New("录音未通过质量门（太短、削波或没有人声）")
+
+// ExtractEmbedding 对一段录音做质量门检查并提取说话人嵌入，不读取或写入档案。
+// 供声纹训练等主动录入场景使用。
+func (r *speakerRecognizer) ExtractEmbedding(samples []float32) ([]float32, error) {
+	if r == nil {
+		return nil, errors.New("speaker recognizer is nil")
+	}
+	activeSamples, ok := qualityGatedSpeakerSamples(samples, r.opts.MinSpeechMS)
+	if !ok {
+		return nil, errSpeakerSampleQuality
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.extractEmbeddingLocked(activeSamples)
+}
+
+// extractEmbeddingLocked 把已过质量门的样本送入嵌入模型，调用方需持有 r.mu。
+func (r *speakerRecognizer) extractEmbeddingLocked(activeSamples []float32) ([]float32, error) {
 	if r.closed || r.extractor == nil {
-		return unknown, errors.New("speaker recognizer is closed")
+		return nil, errors.New("speaker recognizer is closed")
 	}
 	stream := r.extractor.CreateStream()
 	if stream == nil {
-		return unknown, errors.New("Sherpa ONNX could not create speaker embedding stream")
+		return nil, errors.New("Sherpa ONNX could not create speaker embedding stream")
 	}
 	defer sherpa.DeleteOnlineStream(stream)
 	stream.AcceptWaveform(speakerSampleRate, activeSamples)
 	stream.InputFinished()
 	if !r.extractor.IsReady(stream) {
-		return unknown, nil
+		return nil, errSpeakerSampleQuality
 	}
 	embedding, err := normalizeSpeakerEmbedding(r.extractor.Compute(stream))
 	if err != nil {
-		return unknown, fmt.Errorf("invalid speaker embedding: %w", err)
+		return nil, fmt.Errorf("invalid speaker embedding: %w", err)
 	}
 	if len(embedding) != r.dimension {
-		return unknown, fmt.Errorf("speaker embedding dimension mismatch: got %d, want %d", len(embedding), r.dimension)
+		return nil, fmt.Errorf("speaker embedding dimension mismatch: got %d, want %d", len(embedding), r.dimension)
 	}
-	return r.identifyEmbedding(embedding)
+	return embedding, nil
 }
 
 func (r *speakerRecognizer) identifyEmbedding(embedding []float32) (speakerIdentity, error) {
@@ -491,6 +522,96 @@ func (s *speakerStore) Delete(id string) error {
 		}
 	}
 	return fmt.Errorf("speaker %q not found", id)
+}
+
+// ProfileByName 按名字查找档案：先精确匹配，再做归一化包含匹配。
+func (s *speakerStore) ProfileByName(name string) (speakerRecord, bool, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return speakerRecord{}, false, nil
+	}
+	data, err := s.load()
+	if err != nil {
+		return speakerRecord{}, false, err
+	}
+	for _, profile := range data.Speakers {
+		if profile.Name == name {
+			return profile, true, nil
+		}
+	}
+	normalized := normalizeIntentText(name)
+	if normalized == "" {
+		return speakerRecord{}, false, nil
+	}
+	for _, profile := range data.Speakers {
+		if profileNormalized := normalizeIntentText(profile.Name); profileNormalized != "" && strings.Contains(profileNormalized, normalized) {
+			return profile, true, nil
+		}
+	}
+	return speakerRecord{}, false, nil
+}
+
+// AppendTemplates 把若干嵌入作为模板追加到指定档案，返回追加后的模板总数。
+func (s *speakerStore) AppendTemplates(id string, embeddings [][]float32) (int, error) {
+	if len(embeddings) == 0 {
+		return 0, errors.New("no speaker embeddings to append")
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return 0, err
+	}
+	defer unlock()
+	data, err := s.loadLocked()
+	if err != nil {
+		return 0, err
+	}
+	for i := range data.Speakers {
+		if data.Speakers[i].ID == id {
+			for _, embedding := range embeddings {
+				if err := appendSpeakerTemplate(&data.Speakers[i], embedding); err != nil {
+					return 0, fmt.Errorf("append template to speaker %q: %w", id, err)
+				}
+			}
+			count := len(data.Speakers[i].Templates)
+			return count, s.saveLocked(data)
+		}
+	}
+	return 0, fmt.Errorf("speaker %q not found", id)
+}
+
+// CreateProfile 以指定名字和初始模板新建档案，返回新档案 ID。
+func (s *speakerStore) CreateProfile(name string, embeddings [][]float32) (string, error) {
+	name = strings.TrimSpace(name)
+	if !validSpeakerName(name) {
+		return "", errors.New("speaker name must contain 1 to 32 non-control characters")
+	}
+	if len(embeddings) == 0 {
+		return "", errors.New("a new speaker profile needs at least one template")
+	}
+	unlock, err := s.lock()
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+	data, err := s.loadLocked()
+	if err != nil {
+		return "", err
+	}
+	profile, err := newSpeakerRecord(&data, embeddings[0])
+	if err != nil {
+		return "", err
+	}
+	for _, embedding := range embeddings[1:] {
+		if err := appendSpeakerTemplate(&profile, embedding); err != nil {
+			return "", fmt.Errorf("append template to new profile: %w", err)
+		}
+	}
+	profile.Name = name
+	data.Speakers = append(data.Speakers, profile)
+	if err := s.saveLocked(data); err != nil {
+		return "", err
+	}
+	return profile.ID, nil
 }
 
 func (s *speakerStore) bindModel(fingerprint string, dimension int) error {

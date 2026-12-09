@@ -1,0 +1,97 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func newCorrectorTestClient(t *testing.T, handler http.HandlerFunc) (*llmClient, *[]string) {
+	t.Helper()
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		raw, _ := json.Marshal(req)
+		bodies = append(bodies, string(raw))
+		handler(w, r)
+	}))
+	t.Cleanup(server.Close)
+	cfg := defaultConfig()
+	cfg.LLMURL = server.URL
+	cfg.LLMModel = "test-model"
+	return newLLMClient(cfg), &bodies
+}
+
+func TestCorrectTranscriptionFixesHomophoneWithContext(t *testing.T) {
+	client, bodies := newCorrectorTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"text\":\"打开摄像头\"}"}}]}`)
+	})
+	got, err := client.correctTranscription(context.Background(), "打开市向头", []string{"打开摄像头左边的灯", "关闭走廊灯"})
+	if err != nil {
+		t.Fatalf("correctTranscription error: %v", err)
+	}
+	if got != "打开摄像头" {
+		t.Fatalf("corrected = %q, want 打开摄像头", got)
+	}
+	if len(*bodies) == 1 {
+		body := (*bodies)[0]
+		for _, want := range []string{"打开摄像头左边的灯", "识别结果：打开市向头"} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("request missing %q: %s", want, body)
+			}
+		}
+	}
+}
+
+func TestCorrectSpeechTextFallsBackOnError(t *testing.T) {
+	client, _ := newCorrectorTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	app := newApp(defaultConfig(), "")
+	if got := app.correctSpeechText(context.Background(), client, "打开市向头"); got != "打开市向头" {
+		t.Fatalf("correctSpeechText = %q, want original on error", got)
+	}
+}
+
+func TestCorrectSpeechTextIgnoresEmptyAndRunawayOutput(t *testing.T) {
+	app := newApp(defaultConfig(), "")
+	for _, tc := range []struct{ reply, input, want string }{
+		{`{"text":""}`, "打开市向头", "打开市向头"},
+		{`{"text":"好的，我来帮您打开摄像头，请稍等片刻。"}`, "打开市向头", "打开市向头"},
+	} {
+		client, _ := newCorrectorTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"choices":[{"message":{"content":%s}}]}`, strings.ReplaceAll(tc.reply, `"`, `\"`))
+		})
+		if got := app.correctSpeechText(context.Background(), client, tc.input); got != tc.want {
+			t.Fatalf("reply %q: correctSpeechText = %q, want %q", tc.reply, got, tc.want)
+		}
+	}
+}
+
+func TestCorrectSpeechTextSkipsWithoutClient(t *testing.T) {
+	app := newApp(defaultConfig(), "")
+	if got := app.correctSpeechText(context.Background(), nil, "打开市向头"); got != "打开市向头" {
+		t.Fatalf("correctSpeechText without client = %q, want original", got)
+	}
+}
+
+func TestRecentSpeechContextKeepsChronologicalOrder(t *testing.T) {
+	app := newApp(defaultConfig(), "")
+	app.log("info", "系统启动")
+	app.log("speech", "第一句")
+	app.log("tool", "工具完成")
+	app.log("speech", "第二句")
+	app.log("speech", "第三句")
+	got := app.recentSpeechContext(2)
+	if strings.Join(got, "|") != "第二句|第三句" {
+		t.Fatalf("recentSpeechContext = %v, want [第二句 第三句]", got)
+	}
+}

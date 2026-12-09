@@ -76,7 +76,7 @@ func (c *llmClient) decide(ctx context.Context, d *dialogue, tools []ToolInfo, a
 	var prompt strings.Builder
 	prompt.WriteString("你是语音助手。根据对话和 MCP 工具决定下一步，只输出 JSON 对象。\n")
 	prompt.WriteString(`action 是 "reply"、"ask" 或 "tool"。reply 回答用户，ask 主动询问缺失或含糊的信息，tool 调用一个工具。`)
-	prompt.WriteString("\nreply 和 ask 的内容放在 text；tool 填工具名并在 arguments 中填写参数。不要猜测设备名、引脚或其他必要参数。查询或控制有名称或别名的开关时，必须先查询对应的只读 list_switches，再根据用户说法从列表中选择最匹配设备；只使用列表中的精确名称或别名。list_switches 返回项的 alias 是 get_switch 和 set_switch 的 name 参数值。找不到对应设备或存在多个同样匹配的设备时先询问用户，不得自行决定。")
+	prompt.WriteString("\nreply 和 ask 的内容放在 text；tool 填工具名并在 arguments 中填写参数。不要猜测设备名、引脚或其他必要参数。查询或控制有名称或别名的开关时，必须先查询对应的只读 list_switches，再根据用户说法从列表中选择最匹配设备；只使用列表中的精确名称或别名。list_switches 返回项的 alias 是 get_switch 和 set_switch 的 name 参数值。找不到对应设备或存在多个同样匹配的设备时先询问用户，不得自行决定。向用户列出多个候选设备时按固定顺序念出；用户用序号回答（例如“第一个”“第二个”“第3个”）时，按你列出候选的顺序选择对应设备，不要把序号当成设备名。用户要求“所有”“全部”设备（例如“打开所有摄像头”）时，先查询列表，再对每个匹配设备分别调用一次工具，不要只操作一个，也不要再询问用户选哪一个。")
 	prompt.WriteString("\n需要 MCP 工具时，必须先调用 search_tools 搜索目录，再用 inspect_tool 检查选中的工具；只有检查过的工具才能调用。搜索结果只包含名称和简短描述，不要猜工具名或参数。")
 	prompt.WriteString("\n用户可能不看屏幕，reply 和 ask 的 text 都会语音播报。结合上下文决定需要说的内容，用简短自然、普通用户能听懂的中文表达，不要要求用户去界面查看答案。")
 	prompt.WriteString("\n不要在 text 中朗读内部工具名、服务器名、参数字段或原始 JSON；工具执行确认由系统提示，不要自行编写技术性确认。")
