@@ -73,6 +73,10 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 			cached.native.pending != nil && now.Before(cached.native.pending.expiresAt) ||
 			cached.native.pendingForget && !cached.native.lastAt.IsZero() && now.Sub(cached.native.lastAt) <= dialogueIdleTimeout
 	}
+	hasPendingTool := func(cached *session, now time.Time) bool {
+		return cached.dialogue.pending != nil && now.Before(cached.dialogue.pending.expiresAt) ||
+			cached.native.pending != nil && now.Before(cached.native.pending.expiresAt)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -117,6 +121,67 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 			turnCtx := context.WithValue(ctx, speakerTurnKey{}, speakerTurn{
 				Speaker: identity, RequestID: request.RequestID, Memory: memory,
 			})
+			if isMCPReloadRequest(text) {
+				a.mu.Lock()
+				a.intent.Busy = true
+				a.intent.Phase = "connecting"
+				a.intent.LastText = clipText(text, 200)
+				a.intent.Source = "voice-command"
+				a.mu.Unlock()
+				a.broadcast()
+				pending := false
+				for _, cached := range sessions {
+					if hasPendingTool(cached, time.Now()) {
+						pending = true
+						break
+					}
+				}
+				if pending {
+					msg := "还有工具操作正在等待确认，请先确认或取消，再刷新 MCP 工具。"
+					a.logFor(turnCtx, "intent", msg)
+					a.finishIntentFor(turnCtx, "", "", msg, nil)
+					a.requestSpokenAnswer(turnCtx, msg)
+					continue
+				}
+				a.logFor(turnCtx, "intent", "正在按最新配置重新加载 MCP 工具…")
+				a.mu.Lock()
+				latest := a.cfg
+				a.mu.Unlock()
+				cfg.MCPServers = latest.MCPServers
+				cfg.LLMMaxTools = latest.LLMMaxTools
+				cfg.MCPAutoRun = latest.MCPAutoRun
+				next := newMCPManager()
+				report := next.Connect(turnCtx, cfg)
+				if ctx.Err() != nil {
+					next.Close()
+					return
+				}
+				for _, warning := range report.Warnings {
+					a.logFor(turnCtx, "error", warning)
+				}
+				if report.Servers < enabledMCPServerCount(cfg) {
+					next.Close()
+					a.setIntentTools(mgr.Tools())
+					msg := "最新配置未能全部连接，已保留原有工具；请查看设置页中的错误记录。"
+					a.finishIntentFor(turnCtx, "", "", msg, nil)
+					a.requestSpokenAnswer(turnCtx, msg)
+					continue
+				}
+				old := mgr
+				mgr = next
+				a.setIntentTools(mgr.Tools())
+				old.Close()
+				if len(report.Warnings) > 0 {
+					a.logFor(turnCtx, "info", "MCP 工具列表有警告，详情请查看记录")
+				}
+				msg := fmt.Sprintf("MCP 工具已刷新，连接 %d 个服务器，发现 %d 个工具。", report.Servers, report.Tools)
+				if len(report.Warnings) > 0 {
+					msg += "部分工具未加载，请查看界面记录。"
+				}
+				a.finishIntentFor(turnCtx, "", "", msg, nil)
+				a.requestSpokenAnswer(turnCtx, msg)
+				continue
+			}
 			if confirmationAttempt(text) {
 				now := time.Now()
 				blocked := false
@@ -157,19 +222,24 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 }
 
 func hasEnabledMCPServer(cfg Config) bool {
-	for _, server := range cfg.MCPServers {
-		if !server.Disabled {
-			return true
-		}
-	}
-	return false
+	return enabledMCPServerCount(cfg) > 0
 }
 
-func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) {
+func enabledMCPServerCount(cfg Config) int {
+	count := 0
+	for _, server := range cfg.MCPServers {
+		if !server.Disabled {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) mcpReport {
 	a.log("info", "正在连接 MCP 服务器…")
 	rep := mgr.Connect(ctx, cfg)
 	if ctx.Err() != nil {
-		return
+		return rep
 	}
 	tools := mgr.Tools()
 	a.setIntentTools(tools)
@@ -181,6 +251,22 @@ func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) {
 	} else {
 		a.log("info", fmt.Sprintf("语义理解已就绪：%d 个 MCP 工具", len(tools)))
 	}
+	return rep
+}
+
+func isMCPReloadRequest(text string) bool {
+	text = strings.ToLower(strings.Join(strings.Fields(text), ""))
+	for _, phrase := range []string{
+		"重新加载mcp", "重新加载最新mcp", "重新加载最新的mcp", "重新载入mcp",
+		"重载mcp", "重载一下mcp", "刷新mcp", "刷新一下mcp",
+		"加载最新mcp", "加载最新的mcp", "应用最新mcp", "重新连接mcp",
+		"更新mcp工具", "刷新mcp工具",
+	} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) runIntent(ctx context.Context, client *llmClient, mgr *mcpManager, cfg Config, text string) {

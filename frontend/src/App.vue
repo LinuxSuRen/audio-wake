@@ -62,6 +62,7 @@ const logMeta = {
 };
 const status = computed(() => statusMeta[state.value?.status] || statusMeta.idle);
 const locked = computed(() => !state.value || state.value.running || state.value.testing);
+const mcpLocked = computed(() => !state.value || state.value.testing);
 const logs = computed(() => state.value?.logs || []);
 const tools = computed(() => state.value?.intent?.tools || []);
 
@@ -149,6 +150,23 @@ function addServer() {
   syncServers();
 }
 
+async function saveMCPConfig() {
+  const mcpServers = parseServers();
+  if (!mcpServers) return notify(serversError.value, true);
+  const data = await action("/api/mcp/config", (result) =>
+    state.value?.running
+      ? "MCP 配置已保存，不会自动重连；说“重新加载 MCP 工具”使服务器和自动执行设置生效。"
+      : "MCP 配置已保存。",
+  { mcpServers, mcpAutoRun: config.mcpAutoRun });
+  if (data) {
+    serversDirty.value = false;
+    config.mcpServers = data.mcpServers;
+    config.mcpAutoRun = data.mcpAutoRun;
+    serversRaw.value = JSON.stringify(data.mcpServers || [], null, 2);
+    parseServers();
+  }
+}
+
 async function loadRecommendations() {
   try {
     const data = await api("/api/mcp/recommendations");
@@ -172,7 +190,7 @@ function addRecommendedServer(item) {
   while (servers.value.some((existing) => existing.name === server.name)) server.name = `${base}${suffix++}`;
   servers.value.push(server);
   syncServers();
-  notify("已添加到设置草稿，保存全部设置后刷新工具或重新开始监听。");
+  notify("已添加到设置草稿，保存 MCP 配置后生效。");
 }
 
 function changeArgs(server, value) {
@@ -475,7 +493,7 @@ onBeforeUnmount(() => {
     </main>
 
     <main v-show="page === 'settings'">
-      <div class="settings-header"><div><button id="back-button" class="ghost" @click="showPage('front')">← 返回前台</button><h2>设置</h2><p class="sub">配置语音、模型和工具。保存前请先停止监听。</p></div><button class="secondary" :disabled="locked || busyAction" @click="save">保存全部设置</button></div>
+      <div class="settings-header"><div><button id="back-button" class="ghost" @click="showPage('front')">← 返回前台</button><h2>设置</h2><p class="sub">普通设置需停止监听后保存；MCP 配置可随时保存，监听中不会自动重连。</p></div><button class="secondary" :disabled="locked || busyAction" @click="save">保存全部设置</button></div>
       <div class="settings-nav" role="tablist" aria-label="设置分类">
         <button v-for="(item, index) in tabs" :id="`tab-${item.id}`" :key="item.id" role="tab" :aria-selected="tab === item.id" :aria-controls="`panel-${item.id}`" :tabindex="tab === item.id ? 0 : -1" @click="selectTab(item.id)" @keydown="tabKey($event, index)">{{ item.label }}</button>
       </div>
@@ -519,12 +537,12 @@ onBeforeUnmount(() => {
           <section class="card"><div class="card-head"><div><h2>MCP 工具</h2><p class="sub">配置服务器并查看发现的工具</p></div><span class="badge">{{ tools.length }} 工具</span></div>
             <div class="raw-keywords"><div class="raw-head">推荐服务</div>
               <p v-if="recommendationsError" class="hint">{{ recommendationsError }} <button class="ghost" @click="loadRecommendations">重试</button></p>
-              <div v-for="item in recommendations" :key="item.id" class="tool-item"><strong>{{ item.title }}</strong><code>{{ item.package }}</code><span>{{ item.description }}</span><button class="secondary small" :disabled="locked || busyAction || recommendationAdded(item)" @click="addRecommendedServer(item)">{{ recommendationAdded(item) ? "已添加" : "添加此服务" }}</button></div>
-              <p class="hint">点击只添加配置草稿，不会立即安装或启动。保存后刷新工具将启动已启用的服务；可同时添加多个服务，工具总数受「工具总上限」限制。</p>
+              <div v-for="item in recommendations" :key="item.id" class="tool-item"><strong>{{ item.title }}</strong><code>{{ item.package }}</code><span>{{ item.description }}</span><button class="secondary small" :disabled="mcpLocked || busyAction || recommendationAdded(item)" @click="addRecommendedServer(item)">{{ recommendationAdded(item) ? "已添加" : "添加此服务" }}</button></div>
+              <p class="hint">点击只添加配置草稿，不会立即安装或启动。保存后，监听中说“重新加载 MCP 工具”才会连接；停止监听时可测试连接。可同时添加多个服务，工具总数受「工具总上限」限制。</p>
             </div>
-            <label class="switch-row"><input v-model="config.mcpAutoRun" :disabled="locked" type="checkbox">识别后自动执行工具/命令</label>
-            <div class="raw-keywords"><div class="raw-head"><span>服务器</span><button class="secondary small" :disabled="locked || busyAction" @click="action('/api/mcp/refresh', d => d.message)">刷新工具</button></div>
-              <fieldset :disabled="locked">
+            <label class="switch-row"><input v-model="config.mcpAutoRun" :disabled="mcpLocked" type="checkbox" @change="serversDirty = true">识别后自动执行工具/命令</label>
+            <div class="raw-keywords"><div class="raw-head"><span>服务器</span><button class="secondary small" :disabled="locked || busyAction" @click="action('/api/mcp/refresh', d => d.message)">测试连接</button></div>
+              <fieldset :disabled="mcpLocked">
                 <p v-if="serversError" class="hint">{{ serversError }}</p>
                 <div v-for="(server, index) in servers" :key="index" class="mcp-server"><div class="semantic-grid">
                   <label>名称<input v-model="server.name" placeholder="例如 files" @input="syncServers"></label>
@@ -534,8 +552,9 @@ onBeforeUnmount(() => {
                 </div><div class="mcp-server-actions"><label class="switch-row"><input :checked="!server.disabled" type="checkbox" @change="server.disabled = !$event.target.checked; syncServers()">启用</label><button class="ghost" @click="servers.splice(index, 1); syncServers()">移除</button></div></div>
                 <button class="ghost" @click="addServer">＋ 添加服务器</button>
               </fieldset>
-              <p class="hint">stdio 填命令和参数，HTTP 填地址；高级选项可在 JSON 中编辑。刷新工具使用已保存的配置。</p>
-              <details class="mcp-raw"><summary>高级：编辑服务器 JSON <span class="chev">›</span></summary><textarea v-model="serversRaw" :disabled="locked" rows="6" spellcheck="false" @change="changeRawServers" @input="serversDirty = true"></textarea><p class="hint">可使用 env、dir 和 headers 等选项。</p></details>
+              <p class="hint">stdio 填命令和参数，HTTP 填地址；高级选项可在 JSON 中编辑。测试连接不替换监听中的工具。</p>
+              <details class="mcp-raw"><summary>高级：编辑服务器 JSON <span class="chev">›</span></summary><textarea v-model="serversRaw" :disabled="mcpLocked" rows="6" spellcheck="false" @change="changeRawServers" @input="serversDirty = true"></textarea><p class="hint">可使用 env、dir 和 headers 等选项。</p></details>
+              <div class="semantic-actions"><button class="secondary" :disabled="mcpLocked || busyAction || !serversDirty" @click="saveMCPConfig">保存 MCP 配置</button><span v-if="state?.running" class="hint">保存后说“重新加载 MCP 工具”应用新配置。</span></div>
             </div>
             <div class="intent-status"><div class="intent-head"><span>{{ state?.intent?.lastError ? '上次出错' : state?.intent?.busy ? '正在处理…' : '待命' }}</span><span>{{ state?.intent?.lastAt }}</span></div><div class="intent-detail">{{ state?.intent?.lastError || [state?.intent?.lastTool, state?.intent?.lastArgs, state?.intent?.lastResult].filter(Boolean).join(' ') || '工具状态将在此显示。' }}</div></div>
             <div class="intent-tools"><div v-for="tool in tools" :key="tool.name" class="tool-item"><code>{{ tool.name }}</code><span>{{ tool.description }}</span></div></div>

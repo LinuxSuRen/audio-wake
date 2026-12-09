@@ -220,6 +220,26 @@ func (a *App) UpdateConfig(c Config) error {
 	return nil
 }
 
+func (a *App) UpdateMCPConfig(servers []MCPServerConfig, autoRun bool) error {
+	a.mu.Lock()
+	c := a.cfg
+	c.MCPServers = append([]MCPServerConfig(nil), servers...)
+	c.MCPAutoRun = autoRun
+	c.normalize()
+	if err := c.validate(); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	if err := saveConfig(a.cfgPath, c); err != nil {
+		a.mu.Unlock()
+		return fmt.Errorf("保存 MCP 配置失败: %w", err)
+	}
+	a.cfg = c
+	a.mu.Unlock()
+	a.broadcast()
+	return nil
+}
+
 func (a *App) GenerateKeyword(word string) (string, error) {
 	word = strings.TrimSpace(word)
 	if word == "" {
@@ -439,6 +459,7 @@ func (a *App) routes(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/start", a.handleStart)
 	mux.HandleFunc("/api/stop", a.handleStop)
 	mux.HandleFunc("/api/settings", a.handleSettings)
+	mux.HandleFunc("/api/mcp/config", a.handleMCPConfig)
 	mux.HandleFunc("/api/keywords", a.handleKeywords)
 	mux.HandleFunc("/api/keywords/raw", a.handleRawKeywords)
 	mux.HandleFunc("/api/prompt", a.handlePrompt)
@@ -541,6 +562,31 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": a.state().Config})
+}
+
+func (a *App) handleMCPConfig(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		MCPServers *[]MCPServerConfig `json:"mcpServers"`
+		MCPAutoRun *bool              `json:"mcpAutoRun"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.MCPServers == nil || body.MCPAutoRun == nil {
+		writeError(w, http.StatusBadRequest, errors.New("缺少 MCP 服务器或自动执行配置"))
+		return
+	}
+	if err := a.UpdateMCPConfig(*body.MCPServers, *body.MCPAutoRun); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	cfg := a.state().Config
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "mcpServers": cfg.MCPServers, "mcpAutoRun": cfg.MCPAutoRun,
+	})
 }
 
 func (a *App) handleKeywords(w http.ResponseWriter, r *http.Request) {
