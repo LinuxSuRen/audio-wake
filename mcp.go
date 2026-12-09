@@ -230,6 +230,10 @@ func (a *App) preflightSwitchName(ctx context.Context, mgr *mcpManager, target m
 		return check, nil
 	}
 	matches := switchDevicesMatchingText(result, userText)
+	if len(matches) == 0 && strings.TrimSpace(name) != "" {
+		// 用户当前一句是确认语等原因导致原话匹配不到时，退回用模型提供的名称做一次模糊匹配。
+		matches = switchDevicesMatchingText(result, name)
+	}
 	if len(matches) > 1 {
 		check.Matches = false
 		check.Ambiguous = true
@@ -385,8 +389,12 @@ func longestCommonRuneSubstring(left, right string) int {
 }
 
 func switchNameCheckMessage(name string, check switchNameCheck) string {
+	available := switchNamesInList(check.Result)
 	if check.Ambiguous {
 		return fmt.Sprintf("系统已查询设备列表，用户描述同时匹配多个设备：%s。暂未执行操作。必须先让用户从候选中选择一个，不得自行决定或调用设备工具。", strings.Join(check.Candidates, "、"))
+	}
+	if len(available) > 0 {
+		return fmt.Sprintf("系统已查询设备列表，但无法唯一匹配用户提到的设备（模型提供的名称：%q），因此没有执行操作。列表中的可用名称：%s。只可从中选用精确名称；找不到对应设备或仍不确定时，向用户澄清。", name, strings.Join(available, "、"))
 	}
 	return fmt.Sprintf("系统已查询设备列表，但无法唯一匹配用户提到的设备（模型提供的名称：%q），因此没有执行操作。只可从列表结果中选用精确名称；找不到对应设备或仍不确定时，向用户澄清。", name)
 }

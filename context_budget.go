@@ -148,6 +148,34 @@ func contextBudgetError(estimate, reserve, limit int, reason string) error {
 	return &contextBudgetExceededError{estimate: estimate, reserve: reserve, limit: limit, reason: reason}
 }
 
+// currentDialogueInstruction 返回最近一条携带真实指令的用户消息，
+// 跳过工具数据和纯确认语（如“好的”“是”），用于开关名称与用户原话的匹配。
+func currentDialogueInstruction(messages []dialogueMessage) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "user" {
+			continue
+		}
+		content := messages[i].Content
+		if isDialogueToolData(content) || isDialogueConfirmationOnly(content) {
+			continue
+		}
+		return content
+	}
+	return ""
+}
+
+// isDialogueConfirmationOnly 判断用户消息是否只是一句确认或取消，
+// 不携带任何设备或指令信息。
+func isDialogueConfirmationOnly(text string) bool {
+	switch strings.Trim(strings.TrimSpace(text), "，。！？,.!? ") {
+	case "确认", "是", "是的", "对", "好的", "好", "执行", "确认执行",
+		"我确认执行刚才的操作", "我确认执行这个操作", "我确认清空我的记忆",
+		"取消", "不", "不要", "否", "不执行", "取消执行", "我取消刚才的操作":
+		return true
+	}
+	return false
+}
+
 func currentDialogueQuestion(messages []dialogueMessage) int {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].CurrentQuestion {

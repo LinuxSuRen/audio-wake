@@ -389,3 +389,39 @@ func TestNativeCompactionStrictlyReducesAndBoundsIterations(t *testing.T) {
 		t.Fatalf("bounded compression: calls=%d error=%v", calls, err)
 	}
 }
+
+func TestCurrentDialogueInstructionSkipsConfirmations(t *testing.T) {
+	d := &dialogue{}
+	d.add("user", "打开我的摄像头")
+	d.add("assistant", "决定")
+	d.add("user", "好的")
+	if got := currentDialogueInstruction(d.messages); got != "打开我的摄像头" {
+		t.Fatalf("instruction = %q, want original command instead of confirmation", got)
+	}
+
+	d = &dialogue{}
+	d.add("user", "打开摄像头左")
+	d.add("user", "打开摄像头右")
+	if got := currentDialogueInstruction(d.messages); got != "打开摄像头右" {
+		t.Fatalf("instruction = %q, want latest real instruction", got)
+	}
+
+	if got := currentDialogueInstruction(nil); got != "" {
+		t.Fatalf("instruction = %q, want empty for no history", got)
+	}
+}
+
+func TestCurrentNativeInstructionFallsBackBeforeConfirmation(t *testing.T) {
+	messages := []nativeMessage{
+		{Role: "system", Content: "系统约束"},
+		{Role: "user", Content: "打开我的摄像头"},
+		{Role: "assistant", Content: "需要确认"},
+		{Role: "user", Content: "好的", CurrentQuestion: true},
+	}
+	if got := currentNativeInstruction("好的", messages); got != "打开我的摄像头" {
+		t.Fatalf("instruction = %q, want original command", got)
+	}
+	if got := currentNativeInstruction("打开摄像头", messages); got != "打开摄像头" {
+		t.Fatalf("instruction = %q, want current utterance when not a confirmation", got)
+	}
+}

@@ -20,6 +20,9 @@
 *.log
 *.tmp
 
+# Local Go build cache used under the sandboxed environment
+/.gocache/
+
 # OS / editor
 .DS_Store
 .idea/

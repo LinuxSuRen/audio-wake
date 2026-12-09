@@ -176,3 +176,66 @@ func TestConnectMCPSessionSendsConfiguredHeaders(t *testing.T) {
 		t.Fatalf("tools = %+v", result.Tools)
 	}
 }
+
+func newSwitchPanelManager(t *testing.T) *mcpManager {
+	t.Helper()
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"bluetooth_switches":[{"name":"美的蓝牙风扇"}],"switches":[{"alias":"摄像头","pin":3},{"pin":2},{"pin":4}]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "set_switch",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"name": map[string]any{"type": "string"}, "on": map[string]any{"type": "boolean"}},
+			"required":   []string{"on"},
+		},
+	}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{}, nil, nil
+	})
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	t.Cleanup(httpServer.Close)
+	cfg := defaultConfig()
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: httpServer.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	t.Cleanup(func() { mgr.Close() })
+	return mgr
+}
+
+func TestPreflightSwitchNameFallsBackToModelProvidedName(t *testing.T) {
+	mgr := newSwitchPanelManager(t)
+	app := newApp(defaultConfig(), "")
+	binding, ok := mgr.Lookup("panel__set_switch")
+	if !ok {
+		t.Fatal("set_switch binding not found")
+	}
+	args := map[string]any{"name": "摄像头开关", "on": true}
+	check, err := app.preflightSwitchName(context.Background(), mgr, binding, args, "好的")
+	if err != nil {
+		t.Fatalf("preflight error: %v", err)
+	}
+	if !check.Checked || !check.Matches {
+		t.Fatalf("check = %+v, want fuzzy fallback to match the listed alias", check)
+	}
+	if got := args["name"]; got != "摄像头" {
+		t.Fatalf("name = %v, want rewritten to listed alias 摄像头", got)
+	}
+}
+
+func TestSwitchNameCheckMessageListsAvailableNames(t *testing.T) {
+	check := switchNameCheck{
+		Checked: true,
+		List:    ToolInfo{Name: "panel__list_switches"},
+		Result:  `{"switches":[{"alias":"摄像头"},{"name":"灯"}]}`,
+	}
+	msg := switchNameCheckMessage("摄像头开关", check)
+	if !strings.Contains(msg, "摄像头、灯") {
+		t.Fatalf("message = %q, want parsed candidate names listed", msg)
+	}
+}
