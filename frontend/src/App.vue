@@ -63,7 +63,7 @@ const logMeta = {
 const status = computed(() => statusMeta[state.value?.status] || statusMeta.idle);
 const locked = computed(() => !state.value || state.value.running || state.value.testing);
 const mcpLocked = computed(() => !state.value || state.value.testing);
-const logs = computed(() => state.value?.logs || []);
+const logs = computed(() => (state.value?.logs || []).slice().reverse());
 const tools = computed(() => state.value?.intent?.tools || []);
 
 function notify(message, error = false) {
@@ -423,9 +423,10 @@ function tabKey(event, index) {
 function resizeLogs() {
   const element = logsElement.value;
   if (!element || page.value !== "front") return;
-  const items = Array.from(element.querySelectorAll(".log-item")).slice(-10);
+  // 最新记录在最上面：高度按最新的 10 条计算，滚动条停在顶部。
+  const items = Array.from(element.querySelectorAll(".log-item")).slice(0, 10);
   element.style.maxHeight = items.length ? `${items.reduce((sum, item) => sum + item.getBoundingClientRect().height, 0)}px` : "";
-  element.scrollTop = element.scrollHeight;
+  element.scrollTop = 0;
 }
 
 watch(logs, () => nextTick(resizeLogs));
@@ -463,7 +464,7 @@ onBeforeUnmount(() => {
   <div v-if="closed" class="closed-message">小派已退出，可以关闭这个页面了。</div>
   <div v-else class="app">
     <header class="topbar">
-      <div class="brand"><div class="logo">派</div><div><h1>小派</h1><p>离线语音助手</p></div></div>
+      <div class="brand"><img class="logo" src="/logo.svg" alt="小派 logo" width="46" height="46"><div><h1>小派</h1><p>离线语音助手</p></div></div>
       <div class="top-actions">
         <div :class="['status', state?.status || 'idle']"><span class="dot"></span><span>{{ state?.testing && state?.status === 'idle' ? '试听中' : status[0] }}</span></div>
         <button class="primary" :class="{ stop: state?.running }" :disabled="!state || busyAction || state?.testing || state?.status === 'stopping'" @click="action(state?.running ? '/api/stop' : '/api/start', state?.running ? '已停止监听' : '正在启动…')">{{ state?.running ? '停止监听' : state?.status === 'error' ? '重新开始' : '开始监听' }}</button>
@@ -481,7 +482,7 @@ onBeforeUnmount(() => {
         <div class="hero-actions"><button class="ghost" :disabled="locked || busyAction" @click="action('/api/prompt', '提示音已播放')">试听提示音</button><button class="ghost" @click="action('/api/logs/clear', '显示记录已清空')">清空记录</button></div>
       </section>
       <section class="card logs-card">
-        <div class="card-head"><div><h2>对话记录</h2><p class="sub">最近 10 条；向上滚动查看历史。清空仅影响显示。</p></div><span class="badge">{{ logs.length }}</span></div>
+        <div class="card-head"><div><h2>对话记录</h2><p class="sub">最新在前，显示最近 10 条；向下滚动查看历史。清空仅影响显示。</p></div><span class="badge">{{ logs.length }}</span></div>
         <div ref="logsElement" class="logs">
           <div v-if="!logs.length" class="empty"><div class="empty-icon">···</div><p>还没有记录</p><span>开始监听并说「小派」试试</span></div>
           <div v-for="log in logs" :key="log.id" class="log-item" :class="log.kind">
