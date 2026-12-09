@@ -30,6 +30,7 @@ const (
 	defaultLLMModel     = "qwen2.5-0.5b"
 	defaultLLMTimeoutMS = 30000
 	defaultLLMMaxTools  = 12
+	defaultSpeakerModel = "models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 	defaultCommandTimeoutMS = 10000
 	maxCommandTimeoutMS     = 120000
@@ -97,11 +98,20 @@ type Config struct {
 	IntentMode  string       `json:"intentMode"`
 	IntentRules []IntentRule `json:"intentRules"`
 
-	LLMURL       string `json:"llmUrl"`
-	LLMModel     string `json:"llmModel"`
-	LLMAPIKey    string `json:"llmApiKey"`
-	LLMTimeoutMS int    `json:"llmTimeoutMs"`
-	LLMMaxTools  int    `json:"llmMaxTools"`
+	LLMURL                string  `json:"llmUrl"`
+	LLMModel              string  `json:"llmModel"`
+	LLMAPIKey             string  `json:"llmApiKey"`
+	LLMTimeoutMS          int     `json:"llmTimeoutMs"`
+	LLMMaxTools           int     `json:"llmMaxTools"`
+	LLMMaxSteps           int     `json:"llmMaxSteps"`
+	LLMContextTokens      int     `json:"llmContextTokens"`
+	MemoryEnabled         bool    `json:"memoryEnabled"`
+	SpeakerEnabled        bool    `json:"speakerEnabled"`
+	SpeakerModel          string  `json:"speakerModel"`
+	SpeakerMatchThreshold float64 `json:"speakerMatchThreshold"`
+	SpeakerNewThreshold   float64 `json:"speakerNewThreshold"`
+	SpeakerMargin         float64 `json:"speakerMargin"`
+	SpeakerMinSpeechMS    int     `json:"speakerMinSpeechMs"`
 
 	MCPAutoRun bool              `json:"mcpAutoRun"`
 	MCPServers []MCPServerConfig `json:"mcpServers"`
@@ -171,27 +181,35 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 
 func defaultConfig() Config {
 	return Config{
-		KwsDir:            defaultKwsDir,
-		KeywordsFile:      defaultKeywordsFile,
-		AsrDir:            defaultAsrDir,
-		TTSDir:            defaultTTSDir,
-		TTSEngine:         ttsEngineSherpa,
-		PromptFile:        defaultPromptFile,
-		ReadyPrompt:       true,
-		WakeWord:          defaultWakeWord,
-		WaitMS:            defaultWaitMS,
-		SilenceMS:         defaultSilenceMS,
-		MaxSpeechMS:       defaultMaxSpeechMS,
-		VoiceThreshold:    defaultVoiceThreshold,
-		KeywordsThreshold: defaultKeywordThreshold,
-		IntentMode:        defaultIntentMode,
-		IntentRules:       []IntentRule{},
-		LLMURL:            defaultLLMURL,
-		LLMModel:          defaultLLMModel,
-		LLMTimeoutMS:      defaultLLMTimeoutMS,
-		LLMMaxTools:       defaultLLMMaxTools,
-		MCPAutoRun:        true,
-		MCPServers:        []MCPServerConfig{},
+		KwsDir:                defaultKwsDir,
+		KeywordsFile:          defaultKeywordsFile,
+		AsrDir:                defaultAsrDir,
+		TTSDir:                defaultTTSDir,
+		TTSEngine:             ttsEngineSherpa,
+		PromptFile:            defaultPromptFile,
+		ReadyPrompt:           true,
+		WakeWord:              defaultWakeWord,
+		WaitMS:                defaultWaitMS,
+		SilenceMS:             defaultSilenceMS,
+		MaxSpeechMS:           defaultMaxSpeechMS,
+		VoiceThreshold:        defaultVoiceThreshold,
+		KeywordsThreshold:     defaultKeywordThreshold,
+		IntentMode:            defaultIntentMode,
+		IntentRules:           []IntentRule{},
+		LLMURL:                defaultLLMURL,
+		LLMModel:              defaultLLMModel,
+		LLMTimeoutMS:          defaultLLMTimeoutMS,
+		LLMMaxTools:           defaultLLMMaxTools,
+		LLMMaxSteps:           60,
+		LLMContextTokens:      8192,
+		SpeakerEnabled:        true,
+		SpeakerModel:          defaultSpeakerModel,
+		SpeakerMatchThreshold: 0.70,
+		SpeakerNewThreshold:   0.40,
+		SpeakerMargin:         0.10,
+		SpeakerMinSpeechMS:    2000,
+		MCPAutoRun:            true,
+		MCPServers:            []MCPServerConfig{},
 	}
 }
 
@@ -251,6 +269,7 @@ func (c *Config) normalize() {
 	c.LLMURL = strings.TrimSpace(c.LLMURL)
 	c.LLMModel = strings.TrimSpace(c.LLMModel)
 	c.LLMAPIKey = strings.TrimSpace(c.LLMAPIKey)
+	c.SpeakerModel = strings.TrimSpace(c.SpeakerModel)
 
 	// 旧版只有 llmEnabled 开关：开启时迁移到「规则优先，大模型兜底」，
 	// 关闭或没有这个字段时保持关闭，避免新装用户无意中请求模型服务。
@@ -324,6 +343,27 @@ func (c *Config) normalize() {
 	if c.LLMMaxTools <= 0 {
 		c.LLMMaxTools = defaultLLMMaxTools
 	}
+	if c.LLMMaxSteps == 0 {
+		c.LLMMaxSteps = 60
+	}
+	if c.LLMContextTokens == 0 {
+		c.LLMContextTokens = 8192
+	}
+	if c.SpeakerModel == "" {
+		c.SpeakerModel = defaultSpeakerModel
+	}
+	if c.SpeakerMatchThreshold == 0 {
+		c.SpeakerMatchThreshold = 0.70
+	}
+	if c.SpeakerNewThreshold == 0 {
+		c.SpeakerNewThreshold = 0.40
+	}
+	if c.SpeakerMargin == 0 {
+		c.SpeakerMargin = 0.10
+	}
+	if c.SpeakerMinSpeechMS == 0 {
+		c.SpeakerMinSpeechMS = 2000
+	}
 	for i := range c.MCPServers {
 		s := &c.MCPServers[i]
 		s.Name = strings.TrimSpace(s.Name)
@@ -341,6 +381,18 @@ func (c *Config) normalize() {
 }
 
 func (c Config) validate() error {
+	if c.LLMMaxSteps < 1 || c.LLMMaxSteps > 600 {
+		return fmt.Errorf("对话步骤上限需在 1～600 之间")
+	}
+	if c.LLMContextTokens < 2048 || c.LLMContextTokens > 1048576 {
+		return fmt.Errorf("模型上下文窗口需在 2048～1048576 tokens 之间")
+	}
+	if c.SpeakerMatchThreshold <= 0 || c.SpeakerMatchThreshold >= 1 ||
+		c.SpeakerNewThreshold <= 0 || c.SpeakerNewThreshold >= c.SpeakerMatchThreshold ||
+		c.SpeakerMargin <= 0 || c.SpeakerMargin >= 1 ||
+		c.SpeakerMinSpeechMS < 1000 || c.SpeakerMinSpeechMS > 10000 {
+		return fmt.Errorf("声纹阈值须满足 0 < 新人阈值 < 匹配阈值 < 1，分差须在 0～1 之间，有效语音需在 1～10 秒之间")
+	}
 	switch c.TTSEngine {
 	case ttsEngineAuto, ttsEngineOnline, ttsEngineSherpa, ttsEngineEspeak:
 	default:

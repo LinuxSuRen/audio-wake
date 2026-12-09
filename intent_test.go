@@ -44,7 +44,7 @@ func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
 	app := newApp(cfg, "")
 	app.running = true
 	app.voicePrompts = make(chan spokenMessage, 8)
-	jobs := make(chan string, 1)
+	jobs := make(chan intentRequest, 1)
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	go app.runIntentWorker(ctx, cfg, jobs, done)
@@ -58,7 +58,7 @@ func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("startup failure was not spoken")
 	}
-	jobs <- "其他请求"
+	jobs <- newIntentRequest("其他请求", speakerIdentity{})
 	for _, expected := range []string{"重新连接", "设备控制不可用"} {
 		select {
 		case msg := <-app.voicePrompts:
@@ -73,7 +73,7 @@ func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
 		t.Fatal("tool called while server unavailable")
 	}
 	available.Store(true)
-	jobs <- "查询状态"
+	jobs <- newIntentRequest("查询状态", speakerIdentity{})
 	for _, expected := range []string{"重新连接", "已连接"} {
 		select {
 		case msg := <-app.voicePrompts:
@@ -111,7 +111,7 @@ func TestIntentWorkerLocalCommandDoesNotReconnectMCP(t *testing.T) {
 	app := newApp(cfg, "")
 	app.running = true
 	app.voicePrompts = make(chan spokenMessage, 8)
-	jobs := make(chan string, 1)
+	jobs := make(chan intentRequest, 1)
 	done := make(chan struct{})
 	ctx, cancel := context.WithCancel(context.Background())
 	go app.runIntentWorker(ctx, cfg, jobs, done)
@@ -122,7 +122,7 @@ func TestIntentWorkerLocalCommandDoesNotReconnectMCP(t *testing.T) {
 		t.Fatal("startup connection did not finish")
 	}
 	initial := requests.Load()
-	jobs <- "本地"
+	jobs <- newIntentRequest("本地", speakerIdentity{})
 	deadline := time.After(5 * time.Second)
 	for app.state().Intent.LastAt == "" {
 		select {
@@ -456,8 +456,8 @@ func TestRunIntentNoMatchShowsAvailableMCPTools(t *testing.T) {
 	app.runIntent(context.Background(), newLLMClient(cfg), mgr, cfg, "你能干什么")
 
 	got := app.state().Intent
-	if !strings.Contains(request, "panel__status") {
-		t.Fatalf("LLM request did not include the MCP tool: %s", request)
+	if !strings.Contains(request, "search_tools") || !strings.Contains(request, "inspect_tool") || strings.Contains(request, "panel__status") {
+		t.Fatalf("LLM request did not use progressive tool discovery: %s", request)
 	}
 	if !strings.Contains(got.LastResult, "panel__status（查询面板状态）") {
 		t.Fatalf("LastResult = %q", got.LastResult)
@@ -509,7 +509,7 @@ func TestHandleLLMTestUsesSubmittedSettings(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`)
+		io.WriteString(w, `{"choices":[{"message":{"content":"<speak>连接成功</speak>"}}]}`)
 	}))
 	defer srv.Close()
 
@@ -527,8 +527,55 @@ func TestHandleLLMTestUsesSubmittedSettings(t *testing.T) {
 	if auth != "Bearer draft-key" {
 		t.Fatalf("Authorization = %q", auth)
 	}
-	if !strings.Contains(recorder.Body.String(), "聊天补全接口可用") {
+	if !strings.Contains(recorder.Body.String(), "接受工具定义并返回有效 XML") {
 		t.Fatalf("response = %s", recorder.Body.String())
+	}
+}
+
+func TestHandleLLMModels(t *testing.T) {
+	var path, auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth = r.URL.Path, r.Header.Get("Authorization")
+		io.WriteString(w, `{"data":[{"id":"z"},{"id":"a"},{"id":"z"}]}`)
+	}))
+	defer srv.Close()
+
+	app := newApp(defaultConfig(), "")
+	for _, suffix := range []string{"", "/v1", "/v1/chat/completions/"} {
+		body := `{"llmUrl":"` + srv.URL + suffix + `","llmApiKey":"draft-key","llmTimeoutMs":2000}`
+		recorder := httptest.NewRecorder()
+		app.handleLLMModels(recorder, httptest.NewRequest(http.MethodPost, "/api/llm/models", strings.NewReader(body)))
+		if recorder.Code != http.StatusOK || recorder.Body.String() != "{\"models\":[\"a\",\"z\"]}\n" {
+			t.Fatalf("suffix %q: status = %d, body = %s", suffix, recorder.Code, recorder.Body.String())
+		}
+		if path != "/v1/models" || auth != "Bearer draft-key" {
+			t.Fatalf("path = %q, auth = %q", path, auth)
+		}
+	}
+}
+
+func TestHandleLLMModelsErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bad/v1/models":
+			io.WriteString(w, `{"other":[]}`)
+		default:
+			http.Error(w, "unsupported", http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	app := newApp(defaultConfig(), "")
+	for _, body := range []string{
+		`{"llmUrl":"not-a-url","llmTimeoutMs":2000}`,
+		`{"llmUrl":"` + srv.URL + `","llmTimeoutMs":0}`,
+		`{"llmUrl":"` + srv.URL + `","llmTimeoutMs":2000}`,
+		`{"llmUrl":"` + srv.URL + `/bad","llmTimeoutMs":2000}`,
+	} {
+		recorder := httptest.NewRecorder()
+		app.handleLLMModels(recorder, httptest.NewRequest(http.MethodPost, "/api/llm/models", strings.NewReader(body)))
+		if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), `"error"`) {
+			t.Fatalf("body %s: status = %d, response = %s", body, recorder.Code, recorder.Body.String())
+		}
 	}
 }
 

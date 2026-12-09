@@ -9,6 +9,10 @@ const els = {
   heroText: $("heroText"),
   promptBtn: $("promptBtn"),
   clearBtn: $("clearBtn"),
+  frontPage: $("frontPage"),
+  settingsPage: $("settingsPage"),
+  settingsBtn: $("settingsBtn"),
+  backBtn: $("backBtn"),
   logs: $("logs"),
   logCount: $("logCount"),
   wakeWord: $("wakeWord"),
@@ -39,11 +43,17 @@ const els = {
   llmUrl: $("llmUrl"),
   llmModel: $("llmModel"),
   llmApiKey: $("llmApiKey"),
+  llmModels: $("llmModels"),
+  llmModelsBtn: $("llmModelsBtn"),
+  llmModelsStatus: $("llmModelsStatus"),
   llmTimeoutSec: $("llmTimeoutSec"),
   llmMaxTools: $("llmMaxTools"),
   intentRules: $("intentRules"),
   mcpAutoRun: $("mcpAutoRun"),
   mcpServers: $("mcpServers"),
+  mcpEditor: $("mcpEditor"),
+  mcpEditorFieldset: $("mcpEditorFieldset"),
+  mcpAddBtn: $("mcpAddBtn"),
   mcpRefreshBtn: $("mcpRefreshBtn"),
   llmTestBtn: $("llmTestBtn"),
   toolCount: $("toolCount"),
@@ -86,6 +96,11 @@ let toastTimer = null;
 let keywordRawDirty = false;
 let serversDirty = false;
 let rulesDirty = false;
+let wakeWordDirty = false;
+let modelKeyEditedFor = null;
+let modelsRequest = 0;
+let modelsTimer;
+let renderedServers = "";
 
 function applyState(next) {
   state = next;
@@ -100,7 +115,7 @@ function applyState(next) {
     configInitialized = true;
   }
 
-  if (document.activeElement !== els.wakeWord) {
+  if (!wakeWordDirty && document.activeElement !== els.wakeWord) {
     els.wakeWord.value = next.config.wakeWord || "";
   }
   els.keywordLine.textContent = next.keywords || "—";
@@ -109,6 +124,7 @@ function applyState(next) {
   }
   if (!serversDirty && document.activeElement !== els.mcpServers) {
     els.mcpServers.value = JSON.stringify(next.config.mcpServers || [], null, 2);
+    renderMCPServers();
   }
   if (!rulesDirty && document.activeElement !== els.intentRules) {
     els.intentRules.value = JSON.stringify(next.config.intentRules || [], null, 2);
@@ -219,13 +235,20 @@ function renderControls(s) {
   els.mcpServers.disabled = lockSettings;
   els.mcpRefreshBtn.disabled = lockSettings;
   els.llmTestBtn.disabled = lockSettings;
+  els.llmModelsBtn.disabled = lockSettings;
+  els.mcpEditorFieldset.disabled = lockSettings;
+  els.kwsDir.disabled = lockSettings;
+  els.asrDir.disabled = lockSettings;
+  els.keywordsFile.disabled = lockSettings;
+  els.promptFile.disabled = lockSettings;
   els.quitBtn.disabled = s.status === "stopping";
   els.toggleBtn.title = busy ? "请稍候" : "";
 }
 
 function fillConfig(c) {
   if (!c) return;
-  els.wakeWord.value = c.wakeWord || "";
+  modelKeyEditedFor = null;
+  if (!wakeWordDirty) els.wakeWord.value = c.wakeWord || "";
   els.waitSec.value = msToSec(c.waitMs);
   els.silenceSec.value = msToSec(c.silenceMs);
   els.maxSpeechSec.value = msToSec(c.maxSpeechMs);
@@ -251,6 +274,7 @@ function fillConfig(c) {
   els.intentRules.value = JSON.stringify(c.intentRules || [], null, 2);
   els.mcpAutoRun.checked = c.mcpAutoRun !== false;
   els.mcpServers.value = JSON.stringify(c.mcpServers || [], null, 2);
+  renderMCPServers();
 }
 
 function msToSec(ms) {
@@ -375,16 +399,109 @@ function parseMCPServers() {
   if (value && !Array.isArray(value) && typeof value === "object" && "mcpServers" in value) {
     value = value.mcpServers;
   }
-  if (Array.isArray(value)) return value;
+  if (Array.isArray(value)) {
+    value.forEach((server, index) => {
+      if (!server || typeof server !== "object" || Array.isArray(server) ||
+          (server.args !== undefined && (!Array.isArray(server.args) || server.args.some((arg) => typeof arg !== "string")))) {
+        throw new Error(`第 ${index + 1} 个 MCP 服务器配置或参数格式错误`);
+      }
+    });
+    return value;
+  }
   if (!value || typeof value !== "object") {
     throw new Error("MCP 服务器需要是数组或以服务器名为键的对象");
   }
-  return Object.entries(value).map(([name, server]) => {
+  const servers = Object.entries(value).map(([name, server]) => {
     if (!server || typeof server !== "object" || Array.isArray(server)) {
       throw new Error(`MCP 服务器 ${name} 配置需要是一个对象`);
     }
     return { ...server, name: server.name || name };
   });
+  if (servers.some((server) => server.args !== undefined &&
+      (!Array.isArray(server.args) || server.args.some((arg) => typeof arg !== "string")))) {
+    throw new Error("MCP 服务器参数需要是字符串数组");
+  }
+  return servers;
+}
+
+function renderMCPServers() {
+  const raw = els.mcpServers.value;
+  if (raw === renderedServers) return;
+  let servers;
+  try {
+    servers = parseMCPServers();
+  } catch (err) {
+    els.mcpEditor.replaceChildren();
+    const message = document.createElement("p");
+    message.className = "hint";
+    message.textContent = `${err.message}，请先修正 JSON。`;
+    els.mcpEditor.append(message);
+    renderedServers = raw;
+    return;
+  }
+  renderedServers = raw;
+  els.mcpEditor.replaceChildren();
+  servers.forEach((server, index) => {
+    const card = document.createElement("div");
+    card.className = "mcp-server";
+    const fields = document.createElement("div");
+    fields.className = "semantic-grid";
+    for (const [key, title, placeholder] of [
+      ["name", "名称", "例如 files"],
+      ["url", "HTTP 地址", "https://..."],
+      ["command", "stdio 命令", "例如 npx"],
+      ["args", "stdio 参数（每行一个）", "每行一个参数"],
+    ]) {
+      const label = document.createElement("label");
+      label.textContent = title;
+      const input = document.createElement(key === "args" ? "textarea" : "input");
+      input.placeholder = placeholder;
+      if (key === "args") {
+        input.rows = 2;
+        input.value = (server.args || []).join("\n");
+      } else {
+        input.value = server[key] || "";
+      }
+      input.addEventListener("input", () => {
+        if (key === "args") server.args = input.value === "" ? [] : input.value.split("\n");
+        else server[key] = input.value;
+        syncMCPServers(servers);
+      });
+      label.append(input);
+      fields.append(label);
+    }
+    const actions = document.createElement("div");
+    actions.className = "mcp-server-actions";
+    const label = document.createElement("label");
+    label.className = "switch-row";
+    const enabled = document.createElement("input");
+    enabled.type = "checkbox";
+    enabled.checked = !server.disabled;
+    enabled.addEventListener("change", () => {
+      server.disabled = !enabled.checked;
+      syncMCPServers(servers);
+    });
+    label.append(enabled, document.createTextNode("启用"));
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "ghost small";
+    remove.textContent = "移除";
+    remove.addEventListener("click", () => {
+      servers.splice(index, 1);
+      syncMCPServers(servers);
+      renderedServers = "";
+      renderMCPServers();
+    });
+    actions.append(label, remove);
+    card.append(fields, actions);
+    els.mcpEditor.append(card);
+  });
+}
+
+function syncMCPServers(servers) {
+  els.mcpServers.value = JSON.stringify(servers, null, 2);
+  renderedServers = els.mcpServers.value;
+  serversDirty = true;
 }
 
 function parseIntentRules() {
@@ -430,6 +547,54 @@ async function toggleListening() {
 
 els.toggleBtn.addEventListener("click", toggleListening);
 
+const settingsTabs = Array.from(document.querySelectorAll('.settings-nav [role="tab"]'));
+
+function selectSettingsTab(selected) {
+  for (const tab of settingsTabs) {
+    const active = tab === selected;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    $(tab.getAttribute("aria-controls")).hidden = !active;
+  }
+}
+
+for (const tab of settingsTabs) {
+  tab.addEventListener("click", () => selectSettingsTab(tab));
+  tab.addEventListener("keydown", (event) => {
+    const index = settingsTabs.indexOf(tab);
+    let next;
+    if (event.key === "ArrowRight") next = (index + 1) % settingsTabs.length;
+    else if (event.key === "ArrowLeft") next = (index - 1 + settingsTabs.length) % settingsTabs.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = settingsTabs.length - 1;
+    else return;
+    event.preventDefault();
+    selectSettingsTab(settingsTabs[next]);
+    settingsTabs[next].focus();
+  });
+}
+
+els.settingsBtn.addEventListener("click", () => {
+  els.frontPage.hidden = true;
+  els.settingsPage.hidden = false;
+  els.settingsBtn.hidden = true;
+  els.backBtn.focus();
+  window.scrollTo(0, 0);
+});
+
+els.wakeWord.addEventListener("input", () => {
+  wakeWordDirty = true;
+});
+
+els.backBtn.addEventListener("click", () => {
+  els.settingsPage.hidden = true;
+  els.frontPage.hidden = false;
+  els.settingsBtn.hidden = false;
+  els.settingsBtn.focus();
+  resizeLogViewport();
+  window.scrollTo(0, 0);
+});
+
 els.promptBtn.addEventListener("click", async () => {
   els.promptBtn.disabled = true;
   try {
@@ -462,6 +627,7 @@ els.keywordBtn.addEventListener("click", async () => {
   els.keywordBtn.disabled = true;
   try {
     const data = await api("/api/keywords", { word });
+    wakeWordDirty = false;
     keywordRawDirty = false;
     showToast(`已生成关键词：${data.line}`);
   } catch (err) {
@@ -477,6 +643,18 @@ els.keywordRaw.addEventListener("input", () => {
 
 els.mcpServers.addEventListener("input", () => {
   serversDirty = true;
+});
+els.mcpServers.addEventListener("change", renderMCPServers);
+els.mcpAddBtn.addEventListener("click", () => {
+  try {
+    const servers = parseMCPServers();
+    servers.push({ name: "", command: "" });
+    syncMCPServers(servers);
+    renderedServers = "";
+    renderMCPServers();
+  } catch (err) {
+    showToast(err.message, true);
+  }
 });
 
 els.intentRules.addEventListener("input", () => {
@@ -512,6 +690,57 @@ els.llmTestBtn.addEventListener("click", async () => {
   }
 });
 
+async function loadModels() {
+  clearTimeout(modelsTimer);
+  const request = ++modelsRequest;
+  const url = els.llmUrl.value.trim();
+  if (!url || (state && (state.running || state.testing))) return;
+  els.llmModelsBtn.disabled = true;
+  els.llmModelsStatus.textContent = "正在获取模型列表…";
+  try {
+    const data = await api("/api/llm/models", {
+      llmUrl: url,
+      llmApiKey: els.llmApiKey.value.trim(),
+      llmTimeoutMs: secToMs(els.llmTimeoutSec.value),
+    });
+    if (request !== modelsRequest) return;
+    els.llmModels.replaceChildren(...data.models.map((model) => {
+      const option = document.createElement("option");
+      option.value = model;
+      return option;
+    }));
+    els.llmModelsStatus.textContent = data.models.length
+      ? `已获取 ${data.models.length} 个模型，可选择或手动输入。`
+      : "服务未返回模型，可手动输入模型名称。";
+  } catch (err) {
+    if (request !== modelsRequest) return;
+    els.llmModels.replaceChildren();
+    els.llmModelsStatus.textContent = `获取模型列表失败：${err.message}。可手动输入模型名称。`;
+  } finally {
+    if (request === modelsRequest && state) renderControls(state);
+  }
+}
+
+els.llmModelsBtn.addEventListener("click", loadModels);
+for (const input of [els.llmUrl, els.llmApiKey]) {
+  input.addEventListener("input", () => {
+    if (input === els.llmApiKey) modelKeyEditedFor = els.llmUrl.value.trim();
+    ++modelsRequest;
+    clearTimeout(modelsTimer);
+    els.llmModels.replaceChildren();
+    els.llmModelsStatus.textContent = "地址或密钥已修改，填写完成后将尝试获取模型列表。";
+    if (state) renderControls(state);
+  });
+  input.addEventListener("change", () => {
+    clearTimeout(modelsTimer);
+    if (input === els.llmUrl && els.llmApiKey.value.trim() && modelKeyEditedFor !== els.llmUrl.value.trim()) {
+      els.llmModelsStatus.textContent = "地址已修改；请确认密钥后点击「获取模型列表」，或重新输入密钥。";
+      return;
+    }
+    modelsTimer = setTimeout(loadModels, 400);
+  });
+}
+
 els.keywordRawBtn.addEventListener("click", async () => {
   const content = els.keywordRaw.value.trim();
   if (!content) {
@@ -522,6 +751,7 @@ els.keywordRawBtn.addEventListener("click", async () => {
   try {
     const data = await api("/api/keywords/raw", { content });
     keywordRawDirty = false;
+    wakeWordDirty = false;
     showToast(`关键词已保存：${data.line}`);
   } catch (err) {
     showToast(err.message, true);

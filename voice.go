@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -17,6 +16,22 @@ import (
 type spokenMessage struct {
 	text         string
 	waitForReply bool
+	speakerID    string
+	requestID    string
+}
+
+const spokenToolConfirmation = "这项操作需要您的确认，请说确认执行，或取消。"
+
+func spokenProcessingError(err error) string {
+	var budgetErr *contextBudgetExceededError
+	switch {
+	case errors.As(err, &budgetErr):
+		return "处理请求失败，这次需要处理的内容有些多，请把问题分成几次告诉我。"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "处理请求失败，这次等得有点久，请先确认事情是否已经办好。"
+	default:
+		return "处理请求失败，刚才没能顺利处理您的请求，请先确认事情是否已经办好。"
+	}
 }
 
 func (a *App) requestSpokenReply(ctx context.Context, question string) {
@@ -28,6 +43,8 @@ func (a *App) requestSpokenAnswer(ctx context.Context, answer string) {
 }
 
 func (a *App) queueSpokenMessage(ctx context.Context, message spokenMessage) {
+	turn := turnFromContext(ctx)
+	message.speakerID, message.requestID = turn.Speaker.ID, turn.RequestID
 	a.mu.Lock()
 	ch := a.voicePrompts
 	running := a.running
@@ -52,7 +69,12 @@ func (a *App) discardQueuedQuestion(ctx context.Context) {
 		for i := 0; i < count; i++ {
 			select {
 			case message := <-a.voicePrompts:
-				if !message.waitForReply {
+				turn := turnFromContext(ctx)
+				sameOwner := message.speakerID == turn.Speaker.ID
+				if turn.Speaker.ID == "" {
+					sameOwner = sameOwner && message.requestID == turn.RequestID
+				}
+				if !message.waitForReply || !sameOwner {
 					a.voicePrompts <- message
 				}
 			default:
@@ -75,7 +97,7 @@ func (a *App) greeting(ctx context.Context, cfg Config, ready bool) string {
 	a.mu.Lock()
 	lastText, lastResult, lastError, lastAt := a.intent.LastText, a.intent.LastResult, a.intent.LastError, a.intentLastAt
 	a.mu.Unlock()
-	if !ready && !lastAt.IsZero() && time.Since(lastAt) <= dialogueIdleTimeout {
+	if !cfg.SpeakerEnabled && !ready && !lastAt.IsZero() && time.Since(lastAt) <= dialogueIdleTimeout {
 		event += fmt.Sprintf("最近一轮用户说：%s；助手的结果：%s；错误：%s。",
 			clipText(lastText, 120), clipText(lastResult, 120), clipText(lastError, 120))
 	}
@@ -108,79 +130,6 @@ func (a *App) speakGreeting(ctx context.Context, cfg Config, ready bool, synth *
 		return playPCMAtRate(ctx, prompt, sampleRate)
 	}
 	return nil
-}
-
-func spokenToolConfirmation(tool ToolInfo, args map[string]any) string {
-	title := tool.Title
-	if title == "" {
-		title = strings.ReplaceAll(tool.Original, "_", " ")
-	}
-	names := make([]string, 0, len(args))
-	for name := range args {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	var b strings.Builder
-	fmt.Fprintf(&b, "准备在服务器 %s 调用 %s。", tool.Server, title)
-	for _, name := range names {
-		label := name
-		switch name {
-		case "name":
-			label = "名称"
-		case "pin":
-			label = "GPIO 编号"
-		case "on":
-			label = "开关状态"
-		case "minutes":
-			label = "分钟数"
-		}
-		value := spokenValue(args[name])
-		if name == "on" {
-			if enabled, ok := args[name].(bool); ok {
-				if enabled {
-					value = "打开"
-				} else {
-					value = "关闭"
-				}
-			}
-		}
-		fmt.Fprintf(&b, "%s 是 %s。", strings.ReplaceAll(label, "_", " "), value)
-	}
-	b.WriteString("请说确认执行，或取消。")
-	return b.String()
-}
-
-func spokenValue(value any) string {
-	switch v := value.(type) {
-	case bool:
-		if v {
-			return "真"
-		}
-		return "假"
-	case string:
-		return v
-	case nil:
-		return "空"
-	case map[string]any:
-		keys := make([]string, 0, len(v))
-		for key := range v {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		parts := make([]string, 0, len(keys))
-		for _, key := range keys {
-			parts = append(parts, strings.ReplaceAll(key, "_", " ")+" 是 "+spokenValue(v[key]))
-		}
-		return "对象，" + strings.Join(parts, "，") + "，对象结束"
-	case []any:
-		parts := make([]string, 0, len(v))
-		for _, item := range v {
-			parts = append(parts, spokenValue(item))
-		}
-		return "列表，" + strings.Join(parts, "，") + "，列表结束"
-	default:
-		return fmt.Sprint(v)
-	}
 }
 
 type voiceSynthesizer struct {

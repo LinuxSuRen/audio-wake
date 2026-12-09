@@ -122,12 +122,7 @@ fieldset:disabled {
   width: 46px;
   height: 46px;
   border-radius: 15px;
-  display: grid;
-  place-items: center;
-  font-size: 22px;
-  font-weight: 700;
-  color: #06251c;
-  background: linear-gradient(145deg, #7cf0ca, #36c99b);
+  display: block;
   box-shadow: 0 10px 30px rgba(78, 225, 178, 0.28);
 }
 
@@ -148,6 +143,105 @@ fieldset:disabled {
   display: flex;
   align-items: center;
   gap: 14px;
+}
+
+.icon-btn {
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  font-size: 23px;
+}
+
+.settings-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+.settings-header h2 {
+  margin: 18px 0 0;
+}
+
+.settings-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 20px;
+}
+
+.settings-nav button {
+  padding: 9px 13px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  color: var(--muted);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 13px;
+}
+
+.settings-nav button:hover,
+.settings-nav button[aria-selected="true"] {
+  color: var(--mint);
+  border-color: rgba(78, 225, 178, 0.35);
+  background: var(--mint-soft);
+}
+
+.settings-nav button:focus-visible,
+[role="tabpanel"]:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 3px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.settings-layout {
+  max-width: 900px;
+  margin: 0 auto;
+}
+
+.mcp-server {
+  padding: 0 14px 14px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.mcp-server-actions {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+}
+
+.mcp-raw {
+  margin-top: 16px;
+}
+
+.mcp-raw textarea {
+  margin-top: 12px;
+}
+
+.memory-text,
+.memory-turn {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font: inherit;
+  line-height: 1.6;
+}
+
+.memory-turn {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.closed-message {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
 }
 
 .status {
@@ -687,6 +781,7 @@ fieldset:disabled {
 
 .semantic-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 9px;
   margin-top: 14px;
 }
@@ -962,7 +1057,7 @@ footer {
 
   .top-actions {
     width: 100%;
-    justify-content: space-between;
+    flex-wrap: wrap;
   }
 
   .hero {
@@ -980,7 +1075,13 @@ footer {
     flex: 1;
   }
 
-  .settings-grid {
+  .settings-grid,
+  .semantic-grid {
     grid-template-columns: 1fr;
+  }
+
+  .settings-header {
+    align-items: flex-start;
+    flex-direction: column;
   }
 }

@@ -32,6 +32,14 @@
   "llmApiKey": "",
   "llmTimeoutMs": 30000,
   "llmMaxTools": 12,
+  "llmMaxSteps": 60,
+  "llmContextTokens": 8192,
+  "speakerEnabled": true,
+  "speakerModel": "models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx",
+  "speakerMatchThreshold": 0.7,
+  "speakerNewThreshold": 0.4,
+  "speakerMargin": 0.1,
+  "speakerMinSpeechMs": 2000,
   "mcpAutoRun": true,
   "mcpServers": []
 }

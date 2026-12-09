@@ -1,12 +1,17 @@
 # Build output
 /audio-wake
 /dist/
+/frontend/node_modules/
+/ui/dist/
 *.exe
 *.test
 *.out
 
 # Local runtime settings (may contain API keys and machine-specific paths)
 /settings.json
+.audio-wake-memory/
+.audio-wake-speakers/
+.audio-wake-mcp-memory.jsonl
 
 # Downloaded speech models (large, not part of the source repository)
 /models/
@@ -14,6 +19,12 @@
 # Logs and temporary files
 *.log
 *.tmp
+
+# Local Go build cache used under the sandboxed environment
+/.gocache/
+
+# Logo build artifacts synced from docs/logo.svg at build time
+/frontend/public/
 
 # OS / editor
 .DS_Store

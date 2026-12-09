@@ -24,7 +24,7 @@ case "$arch" in
     ;;
 esac
 
-for tool in patchelf ldd dpkg-query tar curl unzip sha256sum; do
+for tool in patchelf ldd dpkg-query tar curl unzip sha256sum npm; do
   if ! command -v "$tool" >/dev/null; then
     echo "Missing required packaging tool: $tool" >&2
     exit 1
@@ -37,8 +37,8 @@ if [ -e "$bundle" ]; then
   echo "$bundle already exists; choose a fresh build directory." >&2
   exit 1
 fi
+npm run build --prefix frontend
 mkdir -p "$bundle/lib" "$bundle/licenses" "$bundle/scripts" "$bundle/assets"
-
 CGO_ENABLED=1 go build -trimpath -o "$bundle/audio-wake" .
 sherpa_dir="$(go list -m -f '{{.Dir}}' github.com/k2-fsa/sherpa-onnx-go-linux)"
 ldd "$bundle/audio-wake" > "$bundle/licenses/linked-libraries.txt"
@@ -85,6 +85,10 @@ go list -m -f '{{.Path}} {{.Dir}}' all | while read -r module dir; do
       cp "$license" "$bundle/licenses/go/$module/"
     fi
   done
+done
+for package in vue @vue/runtime-core @vue/runtime-dom @vue/reactivity @vue/shared; do
+  mkdir -p "$bundle/licenses/npm/$package"
+  cp "frontend/node_modules/$package/LICENSE" "$bundle/licenses/npm/$package/LICENSE"
 done
 
 # sherpa-onnx v1.13.8 bundles ONNX Runtime 1.28.2 (see its cmake/onnxruntime-linux-*.cmake).

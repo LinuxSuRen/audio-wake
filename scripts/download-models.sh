@@ -9,6 +9,9 @@ TTS_NAME="vits-melo-tts-zh_en"
 KWS_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${KWS_NAME}.tar.bz2"
 ASR_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${ASR_NAME}.tar.bz2"
 TTS_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/${TTS_NAME}.tar.bz2"
+SPEAKER_NAME="3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+SPEAKER_SHA256="e6af4d4c444f3dab01d991bb9b7d5af98eb979e329f6c8880a19d5553561ed25"
+SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/${SPEAKER_NAME}"
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {
@@ -51,6 +54,32 @@ if [ ! -f "models/${TTS_NAME}/model.onnx" ]; then
   fetch "$TTS_URL" "$TTS_NAME"
 else
   echo "已存在 models/${TTS_NAME}，跳过"
+fi
+
+speaker_checksum() {
+  if command -v sha256sum >/dev/null; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    echo "校验声纹模型需要 sha256sum 或 shasum" >&2
+    return 1
+  fi
+}
+
+if [ ! -f "models/$SPEAKER_NAME" ]; then
+  echo "下载声纹模型 $SPEAKER_NAME ..."
+  curl -fL --retry 3 "$SPEAKER_URL" -o "$TMP_DIR/$SPEAKER_NAME"
+  if [ "$(speaker_checksum "$TMP_DIR/$SPEAKER_NAME")" != "$SPEAKER_SHA256" ]; then
+    echo "声纹模型 SHA256 校验失败" >&2
+    exit 1
+  fi
+  mv "$TMP_DIR/$SPEAKER_NAME" "models/$SPEAKER_NAME"
+elif [ "$(speaker_checksum "models/$SPEAKER_NAME")" != "$SPEAKER_SHA256" ]; then
+  echo "已有声纹模型校验失败，请检查 models/$SPEAKER_NAME 后重新下载" >&2
+  exit 1
+else
+  echo "已存在且校验通过 models/$SPEAKER_NAME，跳过"
 fi
 
 if [ -x ./audio-wake ]; then

@@ -43,6 +43,13 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build frontend
+        run: |
+          npm ci --prefix frontend
+          npm run build --prefix frontend
       - name: Test
         run: |
           go test -race ./...
@@ -103,7 +110,7 @@ jobs:
             if curl -fsS http://127.0.0.1:8765/api/state -o state.json; then
               grep -q '"running":false' state.json
               curl -fsS http://127.0.0.1:8765/ -o index.html
-              grep -q 'app.js' index.html
+              grep -q '/assets/index-.*\.js' index.html
               exit 0
             fi
             sleep 1

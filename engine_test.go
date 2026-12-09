@@ -6,9 +6,157 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gordonklaus/portaudio"
 )
+
+func TestOpenMicrophone(t *testing.T) {
+	failure := errors.New("device failure")
+	tests := []struct {
+		name        string
+		openErrors  []error
+		initError   error
+		stopError   error
+		wantError   error
+		wantEvents  string
+		wantRetries int
+	}{
+		{name: "ready", wantEvents: "init open"},
+		{
+			name: "device appears after refresh",
+			openErrors: []error{
+				portaudio.NoDefaultInputDevice,
+				fmt.Errorf("default input: %w", portaudio.NoDefaultInputDevice),
+			},
+			wantEvents: "init open stop init open stop init open", wantRetries: 2,
+		},
+		{
+			name: "retry limit", openErrors: []error{
+				portaudio.NoDefaultInputDevice, portaudio.NoDefaultInputDevice,
+				portaudio.NoDefaultInputDevice, portaudio.NoDefaultInputDevice,
+				portaudio.NoDefaultInputDevice,
+			},
+			wantError:  portaudio.NoDefaultInputDevice,
+			wantEvents: "init open stop init open stop init open stop init open stop init open stop", wantRetries: 4,
+		},
+		{
+			name: "other error", openErrors: []error{failure},
+			wantError: failure, wantEvents: "init open stop",
+		},
+		{
+			name: "initialization failure", initError: failure,
+			wantError: failure, wantEvents: "init",
+		},
+		{
+			name: "cleanup failure", openErrors: []error{portaudio.NoDefaultInputDevice}, stopError: failure,
+			wantError: failure, wantEvents: "init open stop",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var events []string
+			opens, retries := 0, 0
+			wantMic := &portaudio.Stream{}
+			mic, err := openMicrophone(context.Background(), 0, microphoneAudio{
+				initialize: func() error {
+					events = append(events, "init")
+					return tt.initError
+				},
+				terminate: func() error {
+					events = append(events, "stop")
+					return tt.stopError
+				},
+				open: func() (*portaudio.Stream, error) {
+					events = append(events, "open")
+					opens++
+					if opens <= len(tt.openErrors) {
+						return nil, tt.openErrors[opens-1]
+					}
+					return wantMic, nil
+				},
+			}, func(kind, text string) {
+				retries++
+				if kind != "info" || !strings.Contains(text, "重新加载音频设备") {
+					t.Errorf("retry log = %q, %q", kind, text)
+				}
+			})
+			if !errors.Is(err, tt.wantError) {
+				t.Fatalf("error = %v, want %v", err, tt.wantError)
+			}
+			if tt.wantError == nil && mic != wantMic {
+				t.Fatalf("microphone = %p, want %p", mic, wantMic)
+			}
+			if tt.wantError != nil && mic != nil {
+				t.Fatal("returned microphone on failure")
+			}
+			if got := strings.Join(events, " "); got != tt.wantEvents {
+				t.Errorf("events = %q, want %q", got, tt.wantEvents)
+			}
+			if retries != tt.wantRetries {
+				t.Errorf("retry logs = %d, want %d", retries, tt.wantRetries)
+			}
+		})
+	}
+}
+
+func TestOpenMicrophoneCancellation(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("before=%t", before), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if before {
+				cancel()
+			}
+			initializes, terminates := 0, 0
+			mic, err := openMicrophone(ctx, time.Hour, microphoneAudio{
+				initialize: func() error {
+					initializes++
+					return nil
+				},
+				terminate: func() error {
+					terminates++
+					return nil
+				},
+				open: func() (*portaudio.Stream, error) {
+					return nil, portaudio.NoDefaultInputDevice
+				},
+			}, func(string, string) { cancel() })
+			if !errors.Is(err, context.Canceled) || mic != nil {
+				t.Fatalf("microphone = %p, error = %v", mic, err)
+			}
+			wantCalls := 1
+			if before {
+				wantCalls = 0
+			}
+			if initializes != wantCalls || terminates != wantCalls {
+				t.Fatalf("initializes = %d, terminates = %d, want %d each", initializes, terminates, wantCalls)
+			}
+		})
+	}
+}
+
+func TestOpenMicrophoneWaitsBeforeRetry(t *testing.T) {
+	const delay = 20 * time.Millisecond
+	var failedAt time.Time
+	_, err := openMicrophone(context.Background(), delay, microphoneAudio{
+		initialize: func() error { return nil },
+		terminate:  func() error { return nil },
+		open: func() (*portaudio.Stream, error) {
+			if failedAt.IsZero() {
+				failedAt = time.Now()
+				return nil, portaudio.NoDefaultInputDevice
+			}
+			if elapsed := time.Since(failedAt); elapsed < delay {
+				t.Errorf("retried after %s, want at least %s", elapsed, delay)
+			}
+			return &portaudio.Stream{}, nil
+		},
+	}, func(string, string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestHandlePromptPlaybackError(t *testing.T) {
 	app := newApp(defaultConfig(), "")

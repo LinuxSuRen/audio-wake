@@ -19,6 +19,12 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	var calls atomic.Int32
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
 	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"灯"}]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{
 		Name:        "set_switch",
 		Description: "打开或关闭开关",
 		InputSchema: map[string]any{
@@ -38,6 +44,8 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 
 	responses := []string{
 		`{"action":"ask","text":"请问要打开哪个设备？"}`,
+		`{"action":"tool","tool":"search_tools","arguments":{"query":"switch"}}`,
+		`{"action":"tool","tool":"inspect_tool","arguments":{"name":"panel__set_switch"}}`,
 		`{"action":"tool","tool":"panel__set_switch","arguments":{"name":"灯"}}`,
 		`{"action":"tool","tool":"panel__set_switch","arguments":{"name":"灯","on":true}}`,
 		`{"action":"reply","text":"灯已打开。"}`,
@@ -95,12 +103,12 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	if !strings.Contains(requests[1], "打开设备") || !strings.Contains(requests[1], "哪个设备") {
 		t.Fatalf("missing prior dialogue: %s", requests[1])
 	}
-	if !strings.Contains(requests[2], "工具参数校验失败") {
-		t.Fatalf("validation feedback not sent to model: %s", requests[2])
+	if !strings.Contains(requests[4], "工具参数校验失败") {
+		t.Fatalf("validation feedback not sent to model: %s", requests[4])
 	}
 	select {
 	case question := <-app.voicePrompts:
-		if !strings.Contains(question.text, "灯") || !strings.Contains(question.text, "打开") || !question.waitForReply {
+		if !strings.Contains(question.text, "确认执行") || !strings.Contains(question.text, "取消") || !question.waitForReply {
 			t.Fatalf("spoken confirmation = %+v", question)
 		}
 	default:
@@ -121,8 +129,8 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	default:
 		t.Fatal("tool result answer was not queued")
 	}
-	if !strings.Contains(requests[3], "灯已打开") {
-		t.Fatalf("tool result not sent to model: %s", requests[3])
+	if !strings.Contains(requests[len(requests)-1], "灯已打开") {
+		t.Fatalf("tool result not sent to model: %s", requests[len(requests)-1])
 	}
 }
 
@@ -143,6 +151,94 @@ func TestDialogueConfirmationCancellation(t *testing.T) {
 	}
 }
 
+func TestExplicitConfirmationWaiver(t *testing.T) {
+	for _, phrase := range []string{"打开摄像头，不用确认", "打开摄像头，不需要再次确认", "打开摄像头，无需确认"} {
+		if !explicitConfirmationWaiver(phrase) {
+			t.Errorf("%q should waive the follow-up confirmation", phrase)
+		}
+	}
+	for _, phrase := range []string{"打开摄像头，请先确认", "确认后再打开摄像头", "打开摄像头，不要未经确认"} {
+		if explicitConfirmationWaiver(phrase) {
+			t.Errorf("%q must not waive the follow-up confirmation", phrase)
+		}
+	}
+	if got := confirmationResponse("确认打开摄像头"); got != 1 {
+		t.Fatalf("confirmationResponse() = %d, want affirmative", got)
+	}
+	if got := confirmationResponse("确认是否打开摄像头"); got != 0 {
+		t.Fatalf("confirmationResponse() = %d, want not a confirmation", got)
+	}
+}
+
+func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
+	var calls atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"摄像头"}]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{Name: "set_switch", InputSchema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+			"on":   map[string]any{"type": "boolean"},
+		},
+		"required": []string{"name", "on"},
+	}}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "已打开"}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeRules
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	cfg.IntentRules = []IntentRule{{
+		Name: "打开摄像头", Keywords: []string{"打开摄像头"}, Tool: "panel.set_switch",
+		Args: map[string]any{"name": "摄像头", "on": true},
+	}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 2)
+	d := &dialogue{}
+	app.runIntentDialogue(context.Background(), nil, mgr, cfg, "打开摄像头，不用确认", d)
+	if calls.Load() != 1 || d.pending != nil || d.confirmationWaived {
+		t.Fatalf("explicit waiver did not execute exactly once: calls=%d, dialogue=%+v", calls.Load(), d)
+	}
+	if answer := <-app.voicePrompts; answer.waitForReply {
+		t.Fatalf("explicit waiver still requested confirmation: %+v", answer)
+	}
+
+	app.runIntentDialogue(context.Background(), nil, mgr, cfg, "打开摄像头", d)
+	if calls.Load() != 1 || d.pending == nil {
+		t.Fatalf("confirmation waiver leaked to a later action: calls=%d, pending=%+v", calls.Load(), d.pending)
+	}
+	if question := <-app.voicePrompts; !question.waitForReply || !strings.Contains(question.text, "确认执行") {
+		t.Fatalf("later action should require confirmation: %+v", question)
+	}
+
+	unknownApp := newApp(cfg, "")
+	unknownApp.running = true
+	unknownApp.voicePrompts = make(chan spokenMessage, 1)
+	unknownCtx := context.WithValue(context.Background(), speakerTurnKey{}, speakerTurn{Speaker: uncertainSpeakerIdentity()})
+	unknownApp.runIntentDialogue(unknownCtx, nil, mgr, cfg, "打开摄像头", &dialogue{})
+	if calls.Load() != 1 {
+		t.Fatal("an unidentified speaker's operation was executed")
+	}
+	if question := <-unknownApp.voicePrompts; !question.waitForReply || !strings.Contains(question.text, "发起者") {
+		t.Fatalf("unidentified operation response = %+v", question)
+	}
+}
+
 func TestExpiredConfirmationDoesNotExecute(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeLLM
@@ -159,7 +255,13 @@ func TestExpiredConfirmationDoesNotExecute(t *testing.T) {
 func TestDialogueToolFailureDoesNotRetry(t *testing.T) {
 	var calls atomic.Int32
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
-	mcp.AddTool(server, &mcp.Tool{Name: "set_switch"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"灯"}]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{Name: "set_switch"}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
 		calls.Add(1)
 		return &mcp.CallToolResult{
 			IsError: true,
@@ -177,7 +279,7 @@ func TestDialogueToolFailureDoesNotRetry(t *testing.T) {
 	defer mgr.Close()
 	app := newApp(cfg, "")
 	d := &dialogue{}
-	if app.recordDialogueToolResult(context.Background(), mgr, d, "panel__set_switch", map[string]any{}) {
+	if app.recordDialogueToolResult(context.Background(), mgr, d, "panel__set_switch", map[string]any{"name": "灯"}) {
 		t.Fatal("tool failure allowed automatic continuation")
 	}
 	if calls.Load() != 1 || !strings.Contains(app.state().Intent.LastError, "返回错误") {
@@ -233,8 +335,15 @@ func TestTemperatureToolResultIsSpoken(t *testing.T) {
 				raw, _ := json.Marshal(request.Messages)
 				requests = append(requests, string(raw))
 				content := `{"action":"reply","text":"当前温度是23.5摄氏度。"}`
-				if mode == intentModeLLM && len(requests) == 1 {
-					content = `{"action":"tool","tool":"panel__read_sensor","arguments":{}}`
+				if mode == intentModeLLM {
+					switch len(requests) {
+					case 1:
+						content = `{"action":"tool","tool":"search_tools","arguments":{"query":"sensor"}}`
+					case 2:
+						content = `{"action":"tool","tool":"inspect_tool","arguments":{"name":"panel__read_sensor"}}`
+					case 3:
+						content = `{"action":"tool","tool":"panel__read_sensor","arguments":{}}`
+					}
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"choices": []any{map[string]any{"message": map[string]string{"content": content}}},
@@ -316,7 +425,19 @@ func TestModelRepliesAreAlwaysSpoken(t *testing.T) {
 func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
 	var calls atomic.Int32
-	mcp.AddTool(server, &mcp.Tool{Name: "set_switch"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "list_switches",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"开关"}]}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{Name: "set_switch", InputSchema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+		},
+		"required": []string{"name"},
+	}}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
 		calls.Add(1)
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "开关已关闭"}}}, nil, nil
 	})
@@ -334,7 +455,10 @@ func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
 	cfg.IntentMode = intentModeHybrid
 	cfg.LLMURL = llmHTTP.URL
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
-	cfg.IntentRules = []IntentRule{{Name: "关闭", Keywords: []string{"关闭"}, Tool: "panel.set_switch"}}
+	cfg.IntentRules = []IntentRule{{
+		Name: "关闭", Keywords: []string{"关闭"}, Tool: "panel.set_switch",
+		Args: map[string]any{"name": "开关"},
+	}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
 		t.Fatalf("connect: %+v", report)

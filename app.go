@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,10 +16,12 @@ import (
 )
 
 type LogEntry struct {
-	ID   int64  `json:"id"`
-	Time string `json:"time"`
-	Kind string `json:"kind"`
-	Text string `json:"text"`
+	ID          int64  `json:"id"`
+	Time        string `json:"time"`
+	Kind        string `json:"kind"`
+	Text        string `json:"text"`
+	SpeakerID   string `json:"speakerId,omitempty"`
+	SpeakerName string `json:"speakerName,omitempty"`
 }
 
 const maskedTTSAPIKey = "********"
@@ -53,11 +56,12 @@ type App struct {
 	keywordRaw string
 
 	intent       IntentStatus
-	intentCh     chan string
+	intentCh     chan intentRequest
 	intentDone   chan struct{}
 	intentCancel context.CancelFunc
 	voicePrompts chan spokenMessage
 	intentLastAt time.Time
+	memory       *memoryStore
 }
 
 func newApp(cfg Config, cfgPath string) *App {
@@ -70,6 +74,7 @@ func newApp(cfg Config, cfgPath string) *App {
 		keywords:   readKeywordLine(cfg.KeywordsFile),
 		keywordRaw: readKeywordFile(cfg.KeywordsFile),
 		intent:     IntentStatus{Tools: []ToolInfo{}},
+		memory:     newMemoryStore(cfgPath),
 	}
 }
 
@@ -102,13 +107,13 @@ func (a *App) Start() error {
 
 	var (
 		intentCtx  context.Context
-		intentJobs chan string
+		intentJobs chan intentRequest
 		intentDone chan struct{}
 	)
 	if cfg.IntentEnabled() {
 		var intentCancel context.CancelFunc
 		intentCtx, intentCancel = context.WithCancel(context.Background())
-		intentJobs = make(chan string, 1)
+		intentJobs = make(chan intentRequest, 1)
 		intentDone = make(chan struct{})
 		a.intentCancel = intentCancel
 		a.intentCh = intentJobs
@@ -211,6 +216,26 @@ func (a *App) UpdateConfig(c Config) error {
 	if err != nil {
 		return fmt.Errorf("保存设置失败: %w", err)
 	}
+	a.broadcast()
+	return nil
+}
+
+func (a *App) UpdateMCPConfig(servers []MCPServerConfig, autoRun bool) error {
+	a.mu.Lock()
+	c := a.cfg
+	c.MCPServers = append([]MCPServerConfig(nil), servers...)
+	c.MCPAutoRun = autoRun
+	c.normalize()
+	if err := c.validate(); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	if err := saveConfig(a.cfgPath, c); err != nil {
+		a.mu.Unlock()
+		return fmt.Errorf("保存 MCP 配置失败: %w", err)
+	}
+	a.cfg = c
+	a.mu.Unlock()
 	a.broadcast()
 	return nil
 }
@@ -434,11 +459,20 @@ func (a *App) routes(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/start", a.handleStart)
 	mux.HandleFunc("/api/stop", a.handleStop)
 	mux.HandleFunc("/api/settings", a.handleSettings)
+	mux.HandleFunc("/api/mcp/config", a.handleMCPConfig)
 	mux.HandleFunc("/api/keywords", a.handleKeywords)
 	mux.HandleFunc("/api/keywords/raw", a.handleRawKeywords)
 	mux.HandleFunc("/api/prompt", a.handlePrompt)
 	mux.HandleFunc("/api/llm/test", a.handleLLMTest)
+	mux.HandleFunc("/api/llm/models", a.handleLLMModels)
+	mux.HandleFunc("/api/memory", a.handleMemory)
+	mux.HandleFunc("/api/memory/clear", a.handleMemoryClear)
+	mux.HandleFunc("/api/memory/history", a.handleMemoryHistory)
+	mux.HandleFunc("/api/memory/edit", a.handleMemoryEdit)
+	mux.HandleFunc("/api/speakers", a.handleSpeakers)
+	mux.HandleFunc("/api/speakers/edit", a.handleSpeakerEdit)
 	mux.HandleFunc("/api/mcp/refresh", a.handleMCPRefresh)
+	mux.HandleFunc("/api/mcp/recommendations", a.handleMCPRecommendations)
 	mux.HandleFunc("/api/logs/clear", a.handleClearLogs)
 	mux.HandleFunc("/api/quit", a.handleQuit)
 	mux.Handle("/", ui)
@@ -530,6 +564,31 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": a.state().Config})
 }
 
+func (a *App) handleMCPConfig(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		MCPServers *[]MCPServerConfig `json:"mcpServers"`
+		MCPAutoRun *bool              `json:"mcpAutoRun"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.MCPServers == nil || body.MCPAutoRun == nil {
+		writeError(w, http.StatusBadRequest, errors.New("缺少 MCP 服务器或自动执行配置"))
+		return
+	}
+	if err := a.UpdateMCPConfig(*body.MCPServers, *body.MCPAutoRun); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	cfg := a.state().Config
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "mcpServers": cfg.MCPServers, "mcpAutoRun": cfg.MCPAutoRun,
+	})
+}
+
 func (a *App) handleKeywords(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
@@ -611,6 +670,182 @@ func (a *App) handleLLMTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+}
+
+func (a *App) handleLLMModels(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		LLMURL       string `json:"llmUrl"`
+		LLMAPIKey    string `json:"llmApiKey"`
+		LLMTimeoutMS int    `json:"llmTimeoutMs"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	body.LLMURL = strings.TrimSpace(body.LLMURL)
+	if err := validateHTTPURL(body.LLMURL); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("LLM 地址无效: %w", err))
+		return
+	}
+	if body.LLMTimeoutMS < 1000 || body.LLMTimeoutMS > 120000 {
+		writeError(w, http.StatusBadRequest, errors.New("模型连接超时需在 1～120 秒之间"))
+		return
+	}
+	cfg := Config{LLMURL: body.LLMURL, LLMAPIKey: body.LLMAPIKey, LLMTimeoutMS: body.LLMTimeoutMS}
+	models, err := newLLMClient(cfg).models(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"models": models})
+}
+
+func (a *App) handleMemory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 GET"))
+		return
+	}
+	a.mu.Lock()
+	store, err := a.selectedMemory(r.URL.Query().Get("speakerId"))
+	a.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	memory, err := store.load("")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory": memory.Memory, "turn": memory.Turn, "recent": memory.Recent, "version": memory.Version,
+	})
+}
+
+func (a *App) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 GET"))
+		return
+	}
+	var before int64
+	if raw := r.URL.Query().Get("before"); raw != "" {
+		var err error
+		before, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil || before <= 0 {
+			writeError(w, http.StatusBadRequest, errors.New("历史游标无效"))
+			return
+		}
+	}
+	a.mu.Lock()
+	store, err := a.selectedMemory(r.URL.Query().Get("speakerId"))
+	a.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	items, more, err := store.historyPage(before, 20)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items, "more": more})
+}
+
+func (a *App) handleMemoryEdit(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		SpeakerID string  `json:"speakerId"`
+		Version   string  `json:"version"`
+		Memory    *string `json:"memory"`
+		DeleteID  int64   `json:"deleteId"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.DeleteID < 0 || (body.Memory == nil && body.DeleteID == 0) {
+		writeError(w, http.StatusBadRequest, errors.New("请选择要修改的记忆或历史"))
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running || a.testing {
+		writeError(w, http.StatusConflict, errors.New("请先停止监听后再修改记忆"))
+		return
+	}
+	store, err := a.selectedMemory(body.SpeakerID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	current, err := store.load("")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if body.Version != current.Version {
+		writeError(w, http.StatusConflict, errors.New("记忆已变化，请刷新后重试"))
+		return
+	}
+	if body.Memory != nil {
+		current.Memory = strings.TrimSpace(*body.Memory)
+		if err := validateMemory(current.Memory); err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+	}
+	if err := store.commit(current.Memory, memoryTurn{ID: current.Turn}, false, body.DeleteID, current.Version); err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *App) handleMemoryClear(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	var body struct {
+		SpeakerID string `json:"speakerId"`
+		Memory    bool   `json:"memory"`
+		History   bool   `json:"history"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if !body.Memory && !body.History {
+		writeError(w, http.StatusBadRequest, errors.New("请选择要清除的内容"))
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.running || a.testing {
+		writeError(w, http.StatusConflict, errors.New("请先停止监听后再清除记忆"))
+		return
+	}
+	store, err := a.selectedMemory(body.SpeakerID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	current, err := store.load("")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if body.Memory {
+		current.Memory = emptyMemory
+	}
+	if err := store.commit(current.Memory, memoryTurn{ID: current.Turn}, body.History, 0, current.Version); err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (a *App) handleMCPRefresh(w http.ResponseWriter, r *http.Request) {

@@ -22,10 +22,11 @@
           <span id="statusText">未启动</span>
         </div>
         <button id="toggleBtn" class="primary">开始监听</button>
+        <button id="settingsBtn" class="ghost icon-btn" aria-label="打开设置" title="打开设置">⚙</button>
       </div>
     </header>
 
-    <main>
+    <main id="frontPage">
       <section class="hero card">
         <div id="pulse" class="pulse">
           <span class="wave w1"></span>
@@ -49,7 +50,6 @@
         </div>
       </section>
 
-      <div class="layout">
         <section class="card logs-card">
           <div class="card-head">
             <div>
@@ -67,7 +67,25 @@
           </div>
         </section>
 
-        <aside class="side">
+    </main>
+
+    <main id="settingsPage" hidden>
+      <div class="settings-header">
+        <div>
+          <button id="backBtn" class="ghost">← 返回前台</button>
+          <h2>设置</h2>
+          <p class="sub">配置语音、模型和工具。保存前请先停止监听。</p>
+        </div>
+        <button id="saveBtn" class="secondary">保存全部设置</button>
+      </div>
+      <div class="settings-nav" role="tablist" aria-label="设置分类">
+        <button id="wakeTab" role="tab" aria-selected="true" aria-controls="wakeSettings">唤醒与识别</button>
+        <button id="semanticTab" role="tab" aria-selected="false" aria-controls="semanticSettings" tabindex="-1">语义与模型</button>
+        <button id="mcpTab" role="tab" aria-selected="false" aria-controls="mcpSettings" tabindex="-1">MCP 工具</button>
+        <button id="fileTab" role="tab" aria-selected="false" aria-controls="fileSettings" tabindex="-1">语音与文件</button>
+      </div>
+      <div class="settings-layout">
+        <div id="wakeSettings" class="side" role="tabpanel" aria-labelledby="wakeTab" tabindex="0">
           <section class="card">
             <div class="card-head">
               <div>
@@ -92,7 +110,6 @@
                 <h2>识别设置</h2>
                 <p class="sub">调整等待、录音和灵敏度</p>
               </div>
-              <button id="saveBtn" class="secondary small">保存</button>
             </div>
             <fieldset id="settingsFieldset" class="settings-grid">
               <label>
@@ -122,16 +139,17 @@
               监听就绪时播放语音提示
             </label>
           </section>
+        </div>
 
+        <div id="semanticSettings" class="side" role="tabpanel" aria-labelledby="semanticTab" tabindex="0" hidden>
           <section class="card">
             <div class="card-head">
               <div>
-                <h2>语义理解 & MCP</h2>
-                <p class="sub">听懂之后调用工具，适合小模型</p>
+                <h2>语义理解与大模型</h2>
+                <p class="sub">选择意图解析方式并配置模型服务</p>
               </div>
               <div class="head-actions">
-                <span id="toolCount" class="badge">0 工具</span>
-                <button id="semanticSaveBtn" class="secondary small">保存</button>
+                <button id="semanticSaveBtn" class="secondary small">保存全部</button>
               </div>
             </div>
 
@@ -151,7 +169,8 @@
               </label>
               <label>
                 模型名称
-                <input id="llmModel" type="text" spellcheck="false" placeholder="qwen2.5-0.5b">
+                <input id="llmModel" type="text" list="llmModels" spellcheck="false" placeholder="选择或输入模型名称">
+                <datalist id="llmModels"></datalist>
               </label>
               <label>
                 API Key（在线服务）
@@ -166,6 +185,11 @@
                 <input id="llmMaxTools" type="number" step="1" min="1" max="64">
               </label>
             </div>
+            <div class="semantic-actions">
+              <button id="llmModelsBtn" class="ghost small" type="button">获取模型列表</button>
+              <button id="llmTestBtn" class="ghost small" type="button">测试连接</button>
+            </div>
+            <p id="llmModelsStatus" class="hint" role="status">填写地址和 API Key 后可获取模型列表，也可手动输入模型名称。</p>
 
             <div class="raw-keywords">
               <div class="raw-head">
@@ -178,6 +202,18 @@
               <p class="hint">规则按顺序匹配关键词；args 支持 {text}、{rest}、{keyword} 占位符。tool 填 MCP 工具名（server__tool 或 server.tool）。command 直接执行本地程序，不经过 shell，只能由规则触发，大模型不能调用；可用 commandArgs、dir、timeoutMs。修改后点「保存」生效。</p>
             </div>
 
+          </section>
+        </div>
+
+        <div id="mcpSettings" class="side" role="tabpanel" aria-labelledby="mcpTab" tabindex="0" hidden>
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>MCP 工具</h2>
+                <p class="sub">配置服务器并查看发现的工具</p>
+              </div>
+              <span id="toolCount" class="badge">0 工具</span>
+            </div>
             <label class="switch-row">
               <input id="mcpAutoRun" type="checkbox">
               <span>识别后自动执行工具/命令</span>
@@ -185,11 +221,19 @@
 
             <div class="raw-keywords">
               <div class="raw-head">
-                <span>MCP 服务器（JSON）</span>
+                <span>服务器</span>
                 <button id="mcpRefreshBtn" class="secondary small">刷新工具</button>
               </div>
-              <textarea id="mcpServers" rows="6" spellcheck="false" placeholder='[{"name":"files","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/tmp"]}]'></textarea>
-              <p class="hint">支持数组或以服务器名为键的对象；stdio 填 command/args，HTTP 填 url，可用 headers 配置认证请求头。默认启用，加 "disabled": true 可停用。</p>
+              <fieldset id="mcpEditorFieldset">
+                <div id="mcpEditor"></div>
+                <button id="mcpAddBtn" class="ghost small" type="button">＋ 添加服务器</button>
+              </fieldset>
+              <p class="hint">stdio 填命令和参数，HTTP 填地址；高级选项可在 JSON 中编辑。刷新工具使用已保存的配置。</p>
+              <details class="mcp-raw">
+                <summary>高级：编辑服务器 JSON <span class="chev">›</span></summary>
+                <textarea id="mcpServers" rows="6" spellcheck="false" placeholder='[{"name":"files","command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","/tmp"]}]'></textarea>
+                <p class="hint">支持数组或以服务器名为键的对象；可使用 env、dir 和 headers 等选项。</p>
+              </details>
             </div>
 
             <div id="intentStatus" class="intent-status">
@@ -201,13 +245,12 @@
             </div>
             <div id="intentTools" class="intent-tools"></div>
 
-            <div class="semantic-actions">
-              <button id="llmTestBtn" class="ghost small">测试连接</button>
-            </div>
           </section>
+        </div>
 
+        <div id="fileSettings" class="side" role="tabpanel" aria-labelledby="fileTab" tabindex="0" hidden>
           <section class="card">
-            <details>
+            <details open>
               <summary>
                 <span>模型与文件</span>
                 <span class="chev">›</span>
@@ -270,7 +313,7 @@
               </div>
             </details>
           </section>
-        </aside>
+        </div>
       </div>
     </main>
 

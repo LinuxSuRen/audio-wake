@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gordonklaus/portaudio"
@@ -240,6 +241,47 @@ func playReadyPrompt(ctx context.Context, enabled bool, play func() error, frame
 	}
 }
 
+type microphoneAudio struct {
+	initialize func() error
+	terminate  func() error
+	open       func() (*portaudio.Stream, error)
+}
+
+func openMicrophone(ctx context.Context, retryDelay time.Duration, audio microphoneAudio, log func(string, string)) (*portaudio.Stream, error) {
+	const maxAttempts = 5
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := audio.initialize(); err != nil {
+			return nil, fmt.Errorf("初始化 PortAudio 失败: %w", err)
+		}
+		mic, err := audio.open()
+		if err == nil {
+			// 成功后由调用方关闭麦克风并终止 PortAudio。
+			return mic, nil
+		}
+		// PortAudio 缓存设备列表，重试前必须终止并重新初始化。
+		if cleanupErr := audio.terminate(); cleanupErr != nil {
+			return nil, errors.Join(fmt.Errorf("打开麦克风失败: %w", err), fmt.Errorf("终止 PortAudio 失败: %w", cleanupErr))
+		}
+		if !errors.Is(err, portaudio.NoDefaultInputDevice) {
+			return nil, fmt.Errorf("打开麦克风失败: %w", err)
+		}
+		if attempt == maxAttempts {
+			return nil, fmt.Errorf("打开麦克风失败（已尝试 %d 次，请检查默认输入设备和麦克风权限）: %w", attempt, err)
+		}
+		log("info", fmt.Sprintf("未检测到默认麦克风（第 %d/%d 次尝试）: %v，将在 %s 后重新加载音频设备", attempt, maxAttempts, err, retryDelay))
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 func runEngine(ctx context.Context, c Config, a *App) error {
 	a.setStatus("loading")
 	a.log("info", "正在加载唤醒模型和识别模型…")
@@ -262,26 +304,46 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 	}
 	defer sherpa.DeleteOfflineRecognizer(rec)
 
-	if err := portaudio.Initialize(); err != nil {
-		return fmt.Errorf("初始化 PortAudio 失败: %w", err)
+	var speakers *speakerRecognizer
+	if c.SpeakerEnabled {
+		speakers, err = newSpeakerRecognizer(a.cfgPath, speakerOptions{
+			Model: c.SpeakerModel, MatchThreshold: c.SpeakerMatchThreshold,
+			NewThreshold: c.SpeakerNewThreshold, Margin: c.SpeakerMargin,
+			MinSpeechMS: c.SpeakerMinSpeechMS,
+		})
+		if err != nil {
+			return fmt.Errorf("加载声纹模型失败（请运行模型下载脚本或在设置中关闭声纹）: %w", err)
+		}
+		defer speakers.Close()
 	}
-	defer portaudio.Terminate()
 
+	// 语音识别错别字纠错：仅在启用大模型意图时启用，失败时自动跳过。
+	var corrector *llmClient
+	if c.IntentUsesLLM() && strings.TrimSpace(c.LLMURL) != "" {
+		corrector = newLLMClient(c)
+	}
 	frames := make(chan []int16, 256)
 	// 用回调模式采集：主循环播放提示音或识别时也不会漏读，
 	// 回调里只做拷贝和非阻塞入队，避免阻塞音频线程。
-	mic, err := portaudio.OpenDefaultStream(1, 0, sampleRate, frameSize, func(buf []int16) {
-		frame := make([]int16, len(buf))
-		copy(frame, buf)
-		select {
-		case frames <- frame:
-		default:
-			// 队列满时丢弃最旧的压力交给主循环 drain，不阻塞音频线程。
-		}
-	})
+	mic, err := openMicrophone(ctx, time.Second, microphoneAudio{
+		initialize: portaudio.Initialize,
+		terminate:  portaudio.Terminate,
+		open: func() (*portaudio.Stream, error) {
+			return portaudio.OpenDefaultStream(1, 0, sampleRate, frameSize, func(buf []int16) {
+				frame := make([]int16, len(buf))
+				copy(frame, buf)
+				select {
+				case frames <- frame:
+				default:
+					// 队列满时丢弃最旧的压力交给主循环 drain，不阻塞音频线程。
+				}
+			})
+		},
+	}, a.log)
 	if err != nil {
-		return fmt.Errorf("打开麦克风失败: %w", err)
+		return err
 	}
+	defer portaudio.Terminate()
 	if err := mic.Start(); err != nil {
 		mic.Close()
 		return fmt.Errorf("启动麦克风失败: %w", err)
@@ -434,10 +496,42 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 				tooLong := time.Since(voiceStart) > maxSpeech
 				if elapsed > silence || tooLong {
 					a.setStatus("recognizing")
+					identity := speakerIdentity{}
 					text := transcribe(rec, speech)
 					if text != "" {
-						a.log("speech", text)
-						a.dispatchIntent(text)
+						if speakers != nil {
+							identity, err = speakers.Identify(speech)
+							if err != nil {
+								return fmt.Errorf("声纹识别失败: %w", err)
+							}
+						}
+						if identity.Reliable {
+							if name := speakerSelfName(text); name != "" {
+								if err := newSpeakerStore(a.cfgPath).Rename(identity.ID, name); err != nil {
+									return fmt.Errorf("更新说话人姓名失败: %w", err)
+								}
+								identity.Name = name
+							}
+						}
+						if speakers != nil && speakerTrainingCommand(text) {
+							// 声纹训练：训练期间独占音频帧，结束后由下方收尾逻辑回到唤醒监听。
+							a.log("wake", "进入声纹训练")
+							if err := runSpeakerTraining(ctx, c, a, synth, frames, speakers, rec, identity); err != nil {
+								if ctx.Err() == nil {
+									a.log("error", fmt.Sprintf("声纹训练失败：%v", err))
+								}
+							}
+						} else {
+							if corrector != nil {
+								if corrected := a.correctSpeechText(ctx, corrector, text); corrected != text {
+									a.log("info", fmt.Sprintf("语音纠错：%s → %s", clipText(text, 60), clipText(corrected, 60)))
+									text = corrected
+								}
+							}
+							request := newIntentRequest(text, identity)
+							a.logFor(context.WithValue(ctx, speakerTurnKey{}, speakerTurn{Speaker: identity, RequestID: request.RequestID}), "speech", text)
+							a.dispatchIntent(request)
+						}
 					} else {
 						a.log("info", "没有识别到内容")
 					}

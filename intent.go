@@ -23,7 +23,7 @@ type IntentStatus struct {
 	LastAt     string     `json:"lastAt"`
 }
 
-func (a *App) dispatchIntent(text string) {
+func (a *App) dispatchIntent(request intentRequest) {
 	a.mu.Lock()
 	ch := a.intentCh
 	running := a.running
@@ -32,13 +32,13 @@ func (a *App) dispatchIntent(text string) {
 		return
 	}
 	select {
-	case ch <- text:
+	case ch <- request:
 	default:
 		a.log("info", "上一条语义指令还在处理，已忽略这句")
 	}
 }
 
-func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan string, done chan<- struct{}) {
+func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan intentRequest, done chan<- struct{}) {
 	defer close(done)
 	defer func() {
 		a.mu.Lock()
@@ -63,43 +63,183 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan strin
 	if cfg.IntentUsesLLM() {
 		client = newLLMClient(cfg)
 	}
-	d := &dialogue{}
+	type session struct {
+		dialogue dialogue
+		native   nativeDialogue
+	}
+	sessions := make(map[string]*session)
+	hasActivePending := func(cached *session, now time.Time) bool {
+		return cached.dialogue.pending != nil && now.Before(cached.dialogue.pending.expiresAt) ||
+			cached.native.pending != nil && now.Before(cached.native.pending.expiresAt) ||
+			cached.native.pendingForget && !cached.native.lastAt.IsZero() && now.Sub(cached.native.lastAt) <= dialogueIdleTimeout
+	}
+	hasPendingTool := func(cached *session, now time.Time) bool {
+		return cached.dialogue.pending != nil && now.Before(cached.dialogue.pending.expiresAt) ||
+			cached.native.pending != nil && now.Before(cached.native.pending.expiresAt)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case text := <-jobs:
-			a.discardQueuedQuestion(ctx)
+		case request, ok := <-jobs:
+			if !ok {
+				return
+			}
+			text := request.Text
+			turnCfg := cfg
+			identity := request.Speaker
+			key := identity.ID
+			var memory *memoryStore
+			if !cfg.SpeakerEnabled {
+				key = "legacy"
+				identity = speakerIdentity{}
+				memory = a.memory
+			} else if identity.Reliable && identity.ID != "" {
+				memory = speakerMemoryStore(a.cfgPath, identity.ID)
+			} else {
+				key = ""
+				identity = speakerIdentity{Name: "身份不确定"}
+				turnCfg.MemoryEnabled = false
+			}
+			current := sessions[key]
+			if current == nil || key == "" {
+				current = &session{}
+				if key != "" {
+					sessions[key] = current
+				}
+			}
+			// 清理过期的短期状态；待确认操作仍交给原有过期提示处理。
+			for id, cached := range sessions {
+				pendingExpired := (cached.dialogue.pending == nil || time.Now().After(cached.dialogue.pending.expiresAt)) &&
+					(cached.native.pending == nil || time.Now().After(cached.native.pending.expiresAt))
+				if id != key && pendingExpired &&
+					time.Since(cached.dialogue.lastAt) > dialogueIdleTimeout &&
+					time.Since(cached.native.lastAt) > dialogueIdleTimeout {
+					delete(sessions, id)
+				}
+			}
+			turnCtx := context.WithValue(ctx, speakerTurnKey{}, speakerTurn{
+				Speaker: identity, RequestID: request.RequestID, Memory: memory,
+			})
+			if isMCPReloadRequest(text) {
+				a.mu.Lock()
+				a.intent.Busy = true
+				a.intent.Phase = "connecting"
+				a.intent.LastText = clipText(text, 200)
+				a.intent.Source = "voice-command"
+				a.mu.Unlock()
+				a.broadcast()
+				pending := false
+				for _, cached := range sessions {
+					if hasPendingTool(cached, time.Now()) {
+						pending = true
+						break
+					}
+				}
+				if pending {
+					msg := "还有工具操作正在等待确认，请先确认或取消，再刷新 MCP 工具。"
+					a.logFor(turnCtx, "intent", msg)
+					a.finishIntentFor(turnCtx, "", "", msg, nil)
+					a.requestSpokenAnswer(turnCtx, msg)
+					continue
+				}
+				a.logFor(turnCtx, "intent", "正在按最新配置重新加载 MCP 工具…")
+				a.mu.Lock()
+				latest := a.cfg
+				a.mu.Unlock()
+				cfg.MCPServers = latest.MCPServers
+				cfg.LLMMaxTools = latest.LLMMaxTools
+				cfg.MCPAutoRun = latest.MCPAutoRun
+				next := newMCPManager()
+				report := next.Connect(turnCtx, cfg)
+				if ctx.Err() != nil {
+					next.Close()
+					return
+				}
+				for _, warning := range report.Warnings {
+					a.logFor(turnCtx, "error", warning)
+				}
+				if report.Servers < enabledMCPServerCount(cfg) {
+					next.Close()
+					a.setIntentTools(mgr.Tools())
+					msg := "最新配置未能全部连接，已保留原有工具；请查看设置页中的错误记录。"
+					a.finishIntentFor(turnCtx, "", "", msg, nil)
+					a.requestSpokenAnswer(turnCtx, msg)
+					continue
+				}
+				old := mgr
+				mgr = next
+				a.setIntentTools(mgr.Tools())
+				old.Close()
+				if len(report.Warnings) > 0 {
+					a.logFor(turnCtx, "info", "MCP 工具列表有警告，详情请查看记录")
+				}
+				msg := fmt.Sprintf("MCP 工具已刷新，连接 %d 个服务器，发现 %d 个工具。", report.Servers, report.Tools)
+				if len(report.Warnings) > 0 {
+					msg += "部分工具未加载，请查看界面记录。"
+				}
+				a.finishIntentFor(turnCtx, "", "", msg, nil)
+				a.requestSpokenAnswer(turnCtx, msg)
+				continue
+			}
+			if confirmationAttempt(text) {
+				now := time.Now()
+				blocked := false
+				for id, cached := range sessions {
+					if id != key && hasActivePending(cached, now) {
+						msg := "这项操作仍在等待发起者确认。请由刚才提出操作的人说“我确认执行刚才的操作”或“取消”。"
+						a.logFor(turnCtx, "intent", msg)
+						a.finishIntentFor(turnCtx, "", "", msg, nil)
+						a.requestSpokenReply(turnCtx, msg)
+						blocked = true
+						break
+					}
+				}
+				if blocked {
+					continue
+				}
+			}
+			a.discardQueuedQuestion(turnCtx)
+			d, native := &current.dialogue, &current.native
 			localCommand := cfg.IntentUsesRules() && firstMatchingRuleIsCommand(cfg.IntentRules, text)
-			if len(mgr.Tools()) == 0 && hasEnabledMCPServer(cfg) && !localCommand && d.pending == nil {
-				a.requestSpokenAnswer(ctx, "设备控制工具不可用，正在尝试重新连接。")
-				a.connectMCP(ctx, mgr, cfg)
+			if len(mgr.Tools()) == 0 && hasEnabledMCPServer(cfg) && !localCommand && d.pending == nil && native.pending == nil && !native.pendingForget {
+				a.requestSpokenAnswer(turnCtx, "设备控制工具不可用，正在尝试重新连接。")
+				a.connectMCP(turnCtx, mgr, cfg)
 				if ctx.Err() != nil {
 					return
 				}
 				if len(mgr.Tools()) > 0 {
-					a.requestSpokenAnswer(ctx, "设备控制工具已连接，正在处理您的请求。")
+					a.requestSpokenAnswer(turnCtx, "设备控制工具已连接，正在处理您的请求。")
 				}
 			}
-			a.runIntentDialogue(ctx, client, mgr, cfg, text, d)
+			if cfg.IntentUsesLLM() {
+				a.runNativeIntentDialogue(turnCtx, client, mgr, turnCfg, text, native)
+			} else {
+				a.runIntentDialogue(turnCtx, client, mgr, turnCfg, text, d)
+			}
 		}
 	}
 }
 
 func hasEnabledMCPServer(cfg Config) bool {
-	for _, server := range cfg.MCPServers {
-		if !server.Disabled {
-			return true
-		}
-	}
-	return false
+	return enabledMCPServerCount(cfg) > 0
 }
 
-func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) {
+func enabledMCPServerCount(cfg Config) int {
+	count := 0
+	for _, server := range cfg.MCPServers {
+		if !server.Disabled {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) mcpReport {
 	a.log("info", "正在连接 MCP 服务器…")
 	rep := mgr.Connect(ctx, cfg)
 	if ctx.Err() != nil {
-		return
+		return rep
 	}
 	tools := mgr.Tools()
 	a.setIntentTools(tools)
@@ -111,6 +251,22 @@ func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) {
 	} else {
 		a.log("info", fmt.Sprintf("语义理解已就绪：%d 个 MCP 工具", len(tools)))
 	}
+	return rep
+}
+
+func isMCPReloadRequest(text string) bool {
+	text = strings.ToLower(strings.Join(strings.Fields(text), ""))
+	for _, phrase := range []string{
+		"重新加载mcp", "重新加载最新mcp", "重新加载最新的mcp", "重新载入mcp",
+		"重载mcp", "重载一下mcp", "刷新mcp", "刷新一下mcp",
+		"加载最新mcp", "加载最新的mcp", "应用最新mcp", "重新连接mcp",
+		"更新mcp工具", "刷新mcp工具",
+	} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) runIntent(ctx context.Context, client *llmClient, mgr *mcpManager, cfg Config, text string) {
@@ -130,7 +286,7 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 	a.intent.LastError = ""
 	a.mu.Unlock()
 	a.broadcast()
-	a.log("intent", "正在理解："+clipText(text, 80))
+	a.logFor(ctx, "intent", "正在理解："+clipText(text, 80))
 
 	tools := mgr.Tools()
 
@@ -143,7 +299,7 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 			a.log("intent", "待确认操作已过期，不会执行")
 			if confirmationResponse(text) == 1 {
 				msg := "待确认操作已过期，请重新提出请求。"
-				a.finishIntent("", "", msg, nil)
+				a.finishIntentFor(ctx, "", "", msg, nil)
 				a.requestSpokenAnswer(ctx, msg)
 				return
 			}
@@ -154,7 +310,7 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 		d.pending = nil
 		switch confirmationResponse(text) {
 		case 1:
-			d.add("user", text)
+			d.addQuestion(text)
 			if pending.fromRule {
 				a.setIntentSource("rule", "")
 				if client != nil && cfg.IntentUsesLLM() {
@@ -168,20 +324,24 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 			}
 			return
 		case -1:
-			d.add("user", text)
+			d.addQuestion(text)
 			d.add("assistant", "已取消待确认的工具调用。")
 			a.log("intent", "已取消工具调用")
-			a.finishIntent("", "", "已取消工具调用", nil)
+			a.finishIntentFor(ctx, "", "", "已取消工具调用", nil)
 			a.requestSpokenAnswer(ctx, "已取消工具调用。")
 			return
 		default:
 			d.add("assistant", "此前待确认的工具调用已取消，用户正在修改或重新提出请求。")
 		}
 	}
+	if d.pending == nil && explicitConfirmationWaiver(text) {
+		d.confirmationWaived = true
+		d.lastAt = time.Now()
+	}
 	// A clarification or correction continues the dialogue before trying keyword rules.
 	if len(d.messages) > 0 && cfg.IntentUsesLLM() && len(tools) > 0 {
 		a.setIntentSource("llm", "")
-		d.add("user", text)
+		d.addQuestion(text)
 		a.continueDialogue(ctx, client, mgr, cfg, d, false)
 		return
 	}
@@ -200,6 +360,7 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 			a.setIntentSource("rule", label)
 			a.log("intent", fmt.Sprintf("规则「%s」命中关键词「%s」", label, match.Keyword))
 			if match.Command != "" {
+				d.confirmationWaived = false
 				a.callIntentCommand(ctx, cfg, match)
 				return
 			}
@@ -213,36 +374,44 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 		if len(tools) == 0 && (cfg.IntentUsesLLM() || hasEnabledMCPServer(cfg) || matchesMCPRule(cfg.IntentRules, text)) {
 			msg := "没有发现可用的 MCP 工具，设备控制不可用，请检查服务器连接。"
 			a.log("intent", "没有可用的 MCP 工具")
-			a.finishIntent("", "", msg, nil)
+			d.confirmationWaived = false
+			a.finishIntentFor(ctx, "", "", msg, nil)
 			a.requestSpokenAnswer(ctx, msg)
 			return
 		}
 		if !cfg.IntentUsesLLM() {
 			a.log("intent", "没有匹配的规则")
-			a.finishIntent("", "", "没有匹配的规则", nil)
+			d.confirmationWaived = false
+			a.finishIntentFor(ctx, "", "", "没有匹配的规则", nil)
 			return
 		}
 		if client == nil {
-			a.finishIntent("", "", "", fmt.Errorf("大模型客户端未初始化"))
+			a.finishIntentFor(ctx, "", "", "", fmt.Errorf("大模型客户端未初始化"))
 			return
 		}
 		a.setIntentSource("llm", "")
-		d.add("user", text)
+		d.addQuestion(text)
 		a.continueDialogue(ctx, client, mgr, cfg, d, false)
 		return
 	}
 
 	if client != nil && cfg.IntentUsesLLM() && cfg.MCPAutoRun {
-		d.add("user", text)
+		d.addQuestion(text)
 	}
 	if binding, ok := mgr.Lookup(tool); ok && cfg.MCPAutoRun && !binding.info.ReadOnly {
-		a.requestToolConfirmation(ctx, d, binding.info, args, true)
-		return
+		if d.confirmationWaived {
+			d.confirmationWaived = false
+			a.logFor(ctx, "intent", "用户明确要求无需二次确认，继续执行本次操作")
+		} else {
+			a.requestToolConfirmation(ctx, cfg, d, binding.info, args, true)
+			return
+		}
 	}
 	if client != nil && cfg.IntentUsesLLM() && cfg.MCPAutoRun {
 		a.executeDialogueTool(ctx, client, mgr, cfg, d, tool, args)
 		return
 	}
+	d.confirmationWaived = false
 	a.callIntentTool(ctx, mgr, cfg, tool, args)
 }
 
@@ -268,37 +437,38 @@ func (a *App) setIntentSource(source, rule string) {
 
 // callIntentCommand 执行由关键词规则显式配置的本地命令。
 // 这条路径与 MCP 工具完全独立，大模型无法触发。
-func (a *App) callIntentCommand(ctx context.Context, cfg Config, match ruleMatch) {
+func (a *App) callIntentCommand(ctx context.Context, cfg Config, match ruleMatch) (string, error) {
 	display := "命令 " + formatRuleCommand(match.Command, match.CommandArgs)
 
 	a.mu.Lock()
 	a.intent.Phase = "calling"
 	a.mu.Unlock()
 	a.broadcast()
-	a.log("intent", "执行本地命令："+display)
+	a.logFor(ctx, "intent", "执行本地命令："+display)
 
 	if !cfg.MCPAutoRun {
 		a.log("info", "已关闭自动执行，只记录命令")
-		a.finishIntent(display, "", "未执行（自动执行已关闭）", nil)
-		return
+		a.finishIntentFor(ctx, display, "", "未执行（自动执行已关闭）", nil)
+		return "未执行（自动执行已关闭）", nil
 	}
 
 	out, err := runRuleCommand(ctx, match)
 	if err != nil {
 		if ctx.Err() == nil {
 			a.log("error", fmt.Sprintf("%s 执行失败：%s", display, clipText(out, 300)))
-			a.finishIntent(display, "", clipText(out, 500), err)
+			a.finishIntentFor(ctx, display, "", clipText(out, 500), err)
 		}
-		return
+		return "", err
 	}
-	a.log("tool", fmt.Sprintf("%s 执行完成：%s", display, clipText(out, 400)))
-	a.finishIntent(display, "", clipText(out, 500), nil)
+	a.logFor(ctx, "tool", fmt.Sprintf("%s 执行完成：%s", display, clipText(out, 400)))
+	a.finishIntentFor(ctx, display, "", clipText(out, 500), nil)
+	return clipText(out, 500), nil
 }
 
 func (a *App) callIntentTool(ctx context.Context, mgr *mcpManager, cfg Config, tool string, args map[string]any) {
 	b, ok := mgr.Lookup(tool)
 	if !ok {
-		a.finishIntent(tool, "", "", fmt.Errorf("选择了不存在的工具 %q", tool))
+		a.finishIntentFor(ctx, tool, "", "", fmt.Errorf("选择了不存在的工具 %q", tool))
 		return
 	}
 	if args == nil {
@@ -312,12 +482,22 @@ func (a *App) callIntentTool(ctx context.Context, mgr *mcpManager, cfg Config, t
 	a.intent.Phase = "calling"
 	a.mu.Unlock()
 	a.broadcast()
-	a.log("intent", fmt.Sprintf("调用 %s，参数 %s", display, argText))
+	a.logFor(ctx, "intent", fmt.Sprintf("调用 %s，参数 %s", display, argText))
 
 	if !cfg.MCPAutoRun {
 		a.log("info", "已关闭自动执行，只记录计划")
-		a.finishIntent(display, argText, "未执行（自动执行已关闭）", nil)
+		a.finishIntentFor(ctx, display, argText, "未执行（自动执行已关闭）", nil)
 		a.requestSpokenAnswer(ctx, "自动执行已关闭，操作没有执行。")
+		return
+	}
+	switchCheck, err := a.preflightSwitchName(ctx, mgr, b, args, "")
+	if err != nil {
+		a.finishIntentFor(ctx, display, argText, "", err)
+		return
+	}
+	if switchCheck.Checked && !switchCheck.Matches {
+		name, _ := args["name"].(string)
+		a.finishIntentFor(ctx, display, argText, "", fmt.Errorf("开关名称 %q 不在 %s 返回的设备列表中，操作未执行", name, switchCheck.List.Name))
 		return
 	}
 
@@ -325,26 +505,34 @@ func (a *App) callIntentTool(ctx context.Context, mgr *mcpManager, cfg Config, t
 	if err != nil {
 		if ctx.Err() == nil {
 			a.setIntentTools(mgr.Tools())
-			a.finishIntent(display, argText, "", fmt.Errorf("工具调用失败，执行状态可能未知，请检查后再操作: %w", err))
+			a.finishIntentFor(ctx, display, argText, "", fmt.Errorf("工具调用失败，执行状态可能未知，请检查后再操作: %w", err))
 		}
 		return
 	}
 	if isErr {
 		a.log("error", fmt.Sprintf("工具 %s 返回错误：%s", display, clipText(out, 300)))
-		a.finishIntent(display, argText, clipText(out, 500), fmt.Errorf("工具 %s 返回错误", display))
+		a.finishIntentFor(ctx, display, argText, clipText(out, 500), fmt.Errorf("工具 %s 返回错误", display))
 		return
 	}
-	a.log("tool", fmt.Sprintf("%s 执行完成：%s", display, clipText(out, 400)))
-	a.finishIntent(display, argText, clipText(out, 500), nil)
+	a.logFor(ctx, "tool", fmt.Sprintf("%s 执行完成：%s", display, clipText(out, 400)))
+	a.finishIntentFor(ctx, display, argText, clipText(out, 500), nil)
 	a.requestSpokenAnswer(ctx, "工具调用完成。")
 }
 
 func (a *App) finishIntent(tool, args, result string, err error) {
+	a.finishIntentFor(context.Background(), tool, args, result, err)
+}
+
+func (a *App) finishIntentFor(ctx context.Context, tool, args, result string, err error) {
 	errText := ""
 	if err != nil {
 		errText = err.Error()
 	}
 	a.mu.Lock()
+	if err != nil && strings.Contains(errText, "达到步骤上限") && a.intent.Phase != "" {
+		err = fmt.Errorf("%w（最后阶段：%s）", err, a.intent.Phase)
+		errText = err.Error()
+	}
 	a.intent.Busy = false
 	a.intent.Phase = ""
 	a.intent.LastTool = tool
@@ -355,8 +543,8 @@ func (a *App) finishIntent(tool, args, result string, err error) {
 	a.intentLastAt = time.Now()
 	a.mu.Unlock()
 	if err != nil {
-		a.log("error", err.Error())
-		a.requestSpokenAnswer(context.Background(), "处理请求失败，"+clipText(err.Error(), 120))
+		a.logFor(ctx, "error", err.Error())
+		a.requestSpokenAnswer(ctx, spokenProcessingError(err))
 	}
 	a.broadcast()
 }
@@ -392,12 +580,23 @@ func (a *App) TestLLMConfig(ctx context.Context, cfg Config) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(cfg.LLMTimeoutMS)*time.Millisecond)
 	defer cancel()
 	client := newLLMClient(cfg)
-	latency, err := client.Ping(ctx)
+	start := time.Now()
+	reply, err := client.nativeChat(ctx, []nativeMessage{
+		{Role: "system", Content: "只输出 <speak>连接成功</speak>，不要调用工具。"},
+		{Role: "user", Content: "测试连接"},
+	}, nil)
+	if err == nil {
+		if len(reply.ToolCalls) != 0 {
+			err = fmt.Errorf("模型测试时意外调用了工具")
+		} else {
+			_, err = parseSpokenResponse(reply.Content, false, false)
+		}
+	}
 	if err != nil {
 		a.log("error", "模型连接测试失败: "+err.Error())
 		return "", err
 	}
-	msg := fmt.Sprintf("模型连接成功：聊天补全接口可用，模型 %s 返回有效 JSON，耗时 %d ms", cfg.LLMModel, latency.Milliseconds())
+	msg := fmt.Sprintf("模型连接成功：聊天补全接口接受工具定义并返回有效 XML，模型 %s，耗时 %d ms", cfg.LLMModel, time.Since(start).Milliseconds())
 	a.log("info", msg)
 	return msg, nil
 }
