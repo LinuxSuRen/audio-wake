@@ -720,8 +720,14 @@ func (a *App) handleMemory(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	facts, err := store.allFacts()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"memory": memory.Memory, "turn": memory.Turn, "recent": memory.Recent, "version": memory.Version,
+		"facts": facts,
 	})
 }
 
@@ -841,7 +847,11 @@ func (a *App) handleMemoryClear(w http.ResponseWriter, r *http.Request) {
 	if body.Memory {
 		current.Memory = emptyMemory
 	}
-	if err := store.commit(current.Memory, memoryTurn{ID: current.Turn}, body.History, 0, current.Version); err != nil {
+	// 清空记忆时连同原子事实一起清除，历史按选项单独清理。
+	if err := store.commitMemory(memoryUpdate{
+		Memory: current.Memory, Turn: memoryTurn{ID: current.Turn},
+		ClearHistory: body.History, ClearFacts: body.Memory,
+	}, current.Version); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
