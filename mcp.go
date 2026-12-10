@@ -62,7 +62,7 @@ func (d switchDevice) argumentName() string {
 
 type mcpManager struct {
 	mu          sync.Mutex
-	sessions    []*mcp.ClientSession
+	sessions    map[string]*mcp.ClientSession // 按配置中的服务器位置和名称索引
 	bindings    map[string]mcpBinding
 	tools       []ToolInfo
 	searchIndex map[string]map[string]struct{}
@@ -76,26 +76,47 @@ type mcpReport struct {
 
 func newMCPManager() *mcpManager {
 	return &mcpManager{
+		sessions:    make(map[string]*mcp.ClientSession),
 		bindings:    make(map[string]mcpBinding),
 		searchIndex: make(map[string]map[string]struct{}),
 	}
 }
 
-// Connect 连接所有启用的 MCP 服务器，并缓存工具列表。
+// mcpServerKey 标识配置中的一个服务器位置。用位置而不是名称，
+// 是为了兼容未命名服务器和同名服务器。
+func mcpServerKey(index int, srv MCPServerConfig) string {
+	name := srv.Name
+	if name == "" {
+		name = fmt.Sprintf("server%d", index+1)
+	}
+	return fmt.Sprintf("%d:%s", index, name)
+}
+
+// Connect 关闭现有会话后重新连接所有启用的 MCP 服务器。
 func (m *mcpManager) Connect(ctx context.Context, cfg Config) mcpReport {
 	m.Close()
+	return m.ConnectMissing(ctx, cfg)
+}
+
+// ConnectMissing 只连接尚未连上的 MCP 服务器，已连接的会话保持可用。
+// 监听期间的持续重连使用它，避免反复启动 stdio 服务或中断正在工作的工具。
+func (m *mcpManager) ConnectMissing(ctx context.Context, cfg Config) mcpReport {
 	var rep mcpReport
 
 	for i, srv := range cfg.MCPServers {
-		if ctx.Err() != nil {
-			break
-		}
 		if srv.Disabled {
 			continue
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		name := srv.Name
 		if name == "" {
 			name = fmt.Sprintf("server%d", i+1)
+		}
+		key := mcpServerKey(i, srv)
+		if m.connected(key) {
+			continue
 		}
 		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		session, err := connectMCPSession(sctx, srv)
@@ -104,9 +125,8 @@ func (m *mcpManager) Connect(ctx context.Context, cfg Config) mcpReport {
 			tools, err = listAllTools(sctx, session)
 			if err == nil {
 				m.mu.Lock()
-				m.sessions = append(m.sessions, session)
+				m.sessions[key] = session
 				m.mu.Unlock()
-				rep.Servers++
 				for _, tool := range tools {
 					m.addTool(name, session, tool)
 				}
@@ -123,9 +143,24 @@ func (m *mcpManager) Connect(ctx context.Context, cfg Config) mcpReport {
 
 	m.mu.Lock()
 	sort.Slice(m.tools, func(i, j int) bool { return m.tools[i].Name < m.tools[j].Name })
+	rep.Servers = len(m.sessions)
 	rep.Tools = len(m.tools)
 	m.mu.Unlock()
 	return rep
+}
+
+func (m *mcpManager) connected(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.sessions[key]
+	return ok
+}
+
+// ConnectedServers 返回当前保持连接的 MCP 服务器数量。
+func (m *mcpManager) ConnectedServers() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions)
 }
 
 func (m *mcpManager) addTool(server string, session *mcp.ClientSession, tool *mcp.Tool) {
@@ -452,6 +487,12 @@ func (m *mcpManager) Call(ctx context.Context, name string, args map[string]any)
 
 func (m *mcpManager) invalidateSession(session *mcp.ClientSession) {
 	m.mu.Lock()
+	for key, s := range m.sessions {
+		if s == session {
+			delete(m.sessions, key)
+			break
+		}
+	}
 	for name, binding := range m.bindings {
 		if binding.session == session {
 			delete(m.bindings, name)
@@ -465,20 +506,17 @@ func (m *mcpManager) invalidateSession(session *mcp.ClientSession) {
 	}
 	m.tools = tools
 	m.rebuildSearchIndexLocked()
-	for i, s := range m.sessions {
-		if s == session {
-			m.sessions = append(m.sessions[:i], m.sessions[i+1:]...)
-			break
-		}
-	}
 	m.mu.Unlock()
 	_ = session.Close()
 }
 
 func (m *mcpManager) Close() {
 	m.mu.Lock()
-	sessions := m.sessions
-	m.sessions = nil
+	sessions := make([]*mcp.ClientSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.sessions = make(map[string]*mcp.ClientSession)
 	m.bindings = make(map[string]mcpBinding)
 	m.tools = nil
 	m.searchIndex = make(map[string]map[string]struct{})
