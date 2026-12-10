@@ -4,6 +4,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 const state = ref(null);
 const config = reactive({});
 const page = ref("front");
+const theme = ref(localStorage.getItem("xiao-pai-theme") || "dark");
 const tab = ref("wake");
 const toast = ref("");
 const toastError = ref(false);
@@ -21,6 +22,7 @@ const modelsStatus = ref("填写地址和 API Key 后可获取模型列表，也
 const memory = ref(null);
 const memoryError = ref("");
 const memoryDraft = ref("");
+const memoryFacts = ref([]);
 const memoryDirty = ref(false);
 const speakers = ref([]);
 const selectedSpeaker = ref("legacy");
@@ -311,6 +313,7 @@ async function loadMemory() {
     if (request !== memoryRequest || selectedSpeaker.value !== speakerId) return;
     memory.value = current;
     memoryDraft.value = current.memory;
+    memoryFacts.value = current.facts || [];
     history.value = page.items || [];
     historyMore.value = page.more;
     memoryError.value = "";
@@ -429,6 +432,11 @@ function resizeLogs() {
   element.scrollTop = 0;
 }
 
+watch(theme, value => {
+  document.documentElement.dataset.theme = value;
+  localStorage.setItem("xiao-pai-theme", value);
+}, { immediate: true });
+
 watch(logs, () => nextTick(resizeLogs));
 watch(page, () => nextTick(resizeLogs));
 
@@ -468,6 +476,7 @@ onBeforeUnmount(() => {
       <div class="top-actions">
         <div :class="['status', state?.status || 'idle']"><span class="dot"></span><span>{{ state?.testing && state?.status === 'idle' ? '试听中' : status[0] }}</span></div>
         <button class="primary" :class="{ stop: state?.running }" :disabled="!state || busyAction || state?.testing || state?.status === 'stopping'" @click="action(state?.running ? '/api/stop' : '/api/start', state?.running ? '已停止监听' : '正在启动…')">{{ state?.running ? '停止监听' : state?.status === 'error' ? '重新开始' : '开始监听' }}</button>
+        <button class="ghost icon-btn" :aria-label="theme === 'dark' ? '切换到亮色主题' : '切换到暗色主题'" :title="theme === 'dark' ? '切换到亮色主题' : '切换到暗色主题'" @click="theme = theme === 'dark' ? 'light' : 'dark'">{{ theme === 'dark' ? '☀' : '🌙' }}</button>
         <button v-if="page === 'front'" id="settings-button" class="ghost icon-btn" aria-label="打开设置" title="打开设置" @click="showPage('settings')">⚙</button>
       </div>
     </header>
@@ -601,7 +610,9 @@ onBeforeUnmount(() => {
             <label>查看档案<select :value="selectedSpeaker" :disabled="busyAction" @change="selectMemorySpeaker"><option value="legacy">旧共享记忆（不自动分配给说话人）</option><option v-for="speaker in speakers" :key="speaker.id" :value="speaker.id">{{ speaker.name }} · {{ speaker.id.slice(0, 8) }}</option></select></label>
             <p class="hint">启用后对话会保存在本机；使用在线模型时，相关记忆和历史会发送到该服务。关闭不会删除已有数据。任务仅记录，不会主动定时提醒。</p>
             <p v-if="memoryError" class="hint">{{ memoryError }}</p>
-            <template v-if="memory"><div class="raw-keywords"><div class="raw-head"><span>长期记忆（第 {{ memory.turn }} 轮）</span><button class="ghost" @click="memoryDirty = false; loadMemory()">放弃草稿并刷新</button></div><textarea v-model="memoryDraft" :disabled="locked" rows="10" spellcheck="false" @input="memoryDirty = true"></textarea><p class="hint">保留四节及各项限制；单独删除一条历史不会自动删除相关记忆。</p><button class="secondary small" :disabled="locked || busyAction || !memoryDirty" @click="editMemory()">保存记忆</button></div>
+            <template v-if="memory">
+              <div class="raw-keywords"><div class="raw-head"><span>长期记忆（第 {{ memory.turn }} 轮）</span><button class="ghost" @click="memoryDirty = false; loadMemory()">放弃草稿并刷新</button></div><textarea v-model="memoryDraft" :disabled="locked" rows="10" spellcheck="false" @input="memoryDirty = true"></textarea><p class="hint">保留[摘要][偏好][任务]三节及各项限制；单独删除一条历史不会自动删除相关记忆。</p><button class="secondary small" :disabled="locked || busyAction || !memoryDirty" @click="editMemory()">保存记忆</button></div>
+              <div class="raw-keywords"><div class="raw-head"><span>原子事实（{{ memoryFacts.length }} 条，自动维护）</span></div><div v-for="fact in memoryFacts" :key="fact.id" class="memory-turn">- {{ fact.text }}<br><span class="sub">第 {{ fact.turn || "—" }} 轮记录</span></div><p v-if="!memoryFacts.length" class="hint">暂无原子事实；对话中出现值得长期记住的信息时自动追加。</p><p class="hint">事实由对话自动追加，最多保留 200 条，超出按最旧淘汰；清空长期记忆会一并删除。</p></div>
               <div class="raw-keywords"><div class="raw-head">历史对话</div><div v-for="turn in history" :key="turn.id" class="memory-turn"><b>你：</b>{{ turn.user }}<br><b>小派：</b>{{ turn.assistant }}<br><button class="ghost" :disabled="locked || busyAction || memoryDirty" @click="editMemory(turn.id)">删除此条</button></div><p v-if="!history.length" class="hint">暂无历史</p><button v-if="historyMore" class="ghost" @click="loadMoreHistory">加载更早的记录</button></div>
             </template>
             <div class="semantic-actions"><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(true, false)">清空长期记忆</button><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(false, true)">清空历史</button><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(true, true)">全部清空</button></div>
