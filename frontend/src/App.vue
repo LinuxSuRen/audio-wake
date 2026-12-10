@@ -579,6 +579,15 @@ onBeforeUnmount(() => {
               <label>唤醒模型目录<input v-model="config.kwsDir" spellcheck="false"></label><label>识别模型目录<input v-model="config.asrDir" spellcheck="false"></label><label>语音合成模型目录<input v-model="config.ttsDir" spellcheck="false"></label><label>关键词文件<input v-model="config.keywordsFile" spellcheck="false"></label><label>提示音文件<input v-model="config.promptFile" spellcheck="false"></label>
             </fieldset>
             <p class="hint">在线语音会把播报文本发送到所配置的服务，可能产生费用。</p>
+            <label class="switch-row"><input v-model="config.ttsCacheEnabled" :disabled="locked" type="checkbox">缓存高频重复语音，减少重复合成</label>
+            <fieldset class="settings-grid" :disabled="locked || !config.ttsCacheEnabled">
+              <label>触发次数<input v-model.number="config.ttsCacheMinHits" type="number" min="1" max="20"></label>
+              <label>统计窗口<span class="input-unit"><input v-model.number="config.ttsCacheWindowMin" type="number" min="1" max="1440"><em>分钟</em></span></label>
+              <label>基础有效期<span class="input-unit"><input v-model.number="config.ttsCacheTTLHours" type="number" min="1" max="8760"><em>小时</em></span></label>
+              <label>每次命中延长<span class="input-unit"><input v-model.number="config.ttsCacheHitExtendHours" type="number" min="0" max="8760"><em>小时</em></span></label>
+              <label>最长有效期<span class="input-unit"><input v-model.number="config.ttsCacheMaxTTLHours" type="number" min="1" max="8760"><em>小时</em></span></label>
+            </fieldset>
+            <p class="hint">仅当同一文本和音色在统计窗口内成功合成达到触发次数后才缓存；每次命中延长有效期，到期自动删除。缓存只保存在本机，关闭后不再新增。</p>
             <div class="raw-keywords"><div class="raw-head"><span>直接编辑关键词文件</span><button class="secondary small" :disabled="locked || busyAction" @click="saveRawKeyword">保存关键词</button></div><textarea v-model="keywordRaw" :disabled="locked" rows="2" spellcheck="false" @input="rawDirty = true"></textarea><p class="hint">每行末尾保留 @唤醒词。</p></div>
           </section>
         </div>

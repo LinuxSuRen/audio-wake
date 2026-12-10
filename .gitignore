@@ -11,6 +11,7 @@
 /settings.json
 .audio-wake-memory/
 .audio-wake-speakers/
+.audio-wake-tts-cache/
 .audio-wake-mcp-memory.jsonl
 
 # Downloaded speech models (large, not part of the source repository)

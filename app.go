@@ -553,7 +553,11 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
 	}
-	cfg := Config{ReadyPrompt: true}
+	cfg := Config{
+		ReadyPrompt:            true,
+		TTSCacheEnabled:        true,
+		TTSCacheHitExtendHours: defaultTTSCacheHitExtendHours,
+	}
 	if !decodeJSON(w, r, &cfg) {
 		return
 	}

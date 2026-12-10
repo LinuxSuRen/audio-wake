@@ -143,25 +143,79 @@ type voiceSynthesizer struct {
 	offlineTooSlow bool
 	log            func(string, string)
 	tts            *sherpa.OfflineTts
+
+	// onlineID/offlineID 用于把合成结果绑定到具体音色；缓存不跨音色复用。
+	onlineID  string
+	offlineID string
+	cache     *ttsCache
+	// playback 是播放接缝，测试可替换，生产环境为 PortAudio。
+	playback func(context.Context, synthesizedAudio) error
+}
+
+func newVoiceSynthesizer(c Config, a *App) *voiceSynthesizer {
+	v := &voiceSynthesizer{
+		dir: c.TTSDir, engine: c.TTSEngine, onlineURL: c.TTSOnlineURL,
+		onlineModel: c.TTSOnlineModel, onlineVoice: c.TTSOnlineVoice,
+		onlineAPIKey: c.TTSOnlineAPIKey, log: a.log,
+	}
+	if v.onlineURL != "" {
+		v.onlineID = onlineSpeechIdentity(v.onlineURL, v.onlineModel, v.onlineVoice)
+	}
+	if v.dir != "" {
+		v.offlineID = offlineSpeechIdentity(v.dir)
+	}
+	if c.TTSCacheEnabled && a.cfgPath != "" {
+		v.cache = newTTSCache(filepath.Join(filepath.Dir(a.cfgPath), ttsCacheDirName),
+			ttsCachePolicyFromConfig(c), a.log)
+	}
+	return v
 }
 
 func (v *voiceSynthesizer) close() {
 	if v.tts != nil {
 		sherpa.DeleteOfflineTts(v.tts)
 	}
+	if v.cache != nil {
+		v.cache.close()
+	}
 }
 
 func (v *voiceSynthesizer) speak(ctx context.Context, text string) error {
+	var (
+		hitKey     string
+		usedEngine string
+	)
+
+	// 在线缓存不依赖网络：即使在线服务正处于退避期，命中也能直接播放。
+	if v.cache != nil && v.onlineID != "" &&
+		(v.engine == ttsEngineAuto || v.engine == ttsEngineOnline) {
+		key := v.cache.key(v.onlineID, text)
+		if audio, ok := v.cache.lookup(key); ok {
+			v.cache.touch(key)
+			return v.playAudio(ctx, audio)
+		}
+	}
+
 	audio, useEspeak, err := selectSpeech(ctx, v.engine, v.onlineURL != "" && time.Now().After(v.onlineRetryAt),
 		func(ctx context.Context) (synthesizedAudio, error) {
 			audio, err := onlineSpeech(ctx, v.onlineURL, v.onlineModel, v.onlineVoice, v.onlineAPIKey, text)
 			if err != nil && ctx.Err() == nil {
 				v.onlineRetryAt = time.Now().Add(30 * time.Second)
 			}
+			if err == nil {
+				usedEngine = ttsEngineOnline
+			}
 			return audio, err
 		},
 		func(ctx context.Context) (synthesizedAudio, error) {
-			return v.generateOffline(ctx, func(ctx context.Context) (synthesizedAudio, error) {
+			if v.cache != nil && v.offlineID != "" {
+				key := v.cache.key(v.offlineID, text)
+				if audio, ok := v.cache.lookup(key); ok {
+					hitKey = key
+					return audio, nil
+				}
+			}
+			audio, err := v.generateOffline(ctx, func(ctx context.Context) (synthesizedAudio, error) {
 				audio, err := v.generate(ctx, text)
 				if err != nil {
 					return synthesizedAudio{}, err
@@ -172,6 +226,10 @@ func (v *voiceSynthesizer) speak(ctx context.Context, text string) error {
 				}
 				return synthesizedAudio{samples: pcm, rate: audio.SampleRate}, nil
 			})
+			if err == nil {
+				usedEngine = ttsEngineSherpa
+			}
+			return audio, err
 		}, v.log)
 	if err != nil {
 		return err
@@ -179,7 +237,28 @@ func (v *voiceSynthesizer) speak(ctx context.Context, text string) error {
 	if useEspeak {
 		return speakWithEspeak(ctx, text)
 	}
-	err = playPCMAtRate(ctx, audio.samples, audio.rate)
+	if hitKey != "" {
+		v.cache.touch(hitKey)
+	} else if v.cache != nil {
+		voice := ""
+		switch usedEngine {
+		case ttsEngineOnline:
+			voice = v.onlineID
+		case ttsEngineSherpa:
+			voice = v.offlineID
+		}
+		if voice != "" {
+			v.cache.observe(voice, text, audio)
+		}
+	}
+	return v.playAudio(ctx, audio)
+}
+
+func (v *voiceSynthesizer) playAudio(ctx context.Context, audio synthesizedAudio) error {
+	if v.playback != nil {
+		return v.playback(ctx, audio)
+	}
+	err := playPCMAtRate(ctx, audio.samples, audio.rate)
 	if errors.Is(err, portaudio.OutputUnderflowed) {
 		if v.log != nil {
 			v.log("error", fmt.Sprintf("语音播放时输出缓冲不足: %v", err))
