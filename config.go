@@ -32,6 +32,12 @@ const (
 	defaultLLMMaxTools  = 12
 	defaultSpeakerModel = "models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
+	defaultTTSCacheMinHits        = 2
+	defaultTTSCacheWindowMin      = 30
+	defaultTTSCacheTTLHours       = 72
+	defaultTTSCacheHitExtendHours = 12
+	defaultTTSCacheMaxTTLHours    = 720
+
 	defaultCommandTimeoutMS = 10000
 	maxCommandTimeoutMS     = 120000
 
@@ -77,23 +83,29 @@ type IntentRule struct {
 
 // Config 是界面可编辑、并持久化到 settings.json 的全部设置。
 type Config struct {
-	KwsDir            string  `json:"kwsDir"`
-	KeywordsFile      string  `json:"keywordsFile"`
-	AsrDir            string  `json:"asrDir"`
-	TTSDir            string  `json:"ttsDir"`
-	TTSEngine         string  `json:"ttsEngine"`
-	TTSOnlineURL      string  `json:"ttsOnlineUrl"`
-	TTSOnlineModel    string  `json:"ttsOnlineModel"`
-	TTSOnlineVoice    string  `json:"ttsOnlineVoice"`
-	TTSOnlineAPIKey   string  `json:"ttsOnlineApiKey"`
-	PromptFile        string  `json:"promptFile"`
-	ReadyPrompt       bool    `json:"readyPrompt"`
-	WakeWord          string  `json:"wakeWord"`
-	WaitMS            int     `json:"waitMs"`
-	SilenceMS         int     `json:"silenceMs"`
-	MaxSpeechMS       int     `json:"maxSpeechMs"`
-	VoiceThreshold    float64 `json:"voiceThreshold"`
-	KeywordsThreshold float64 `json:"keywordsThreshold"`
+	KwsDir                 string  `json:"kwsDir"`
+	KeywordsFile           string  `json:"keywordsFile"`
+	AsrDir                 string  `json:"asrDir"`
+	TTSDir                 string  `json:"ttsDir"`
+	TTSEngine              string  `json:"ttsEngine"`
+	TTSOnlineURL           string  `json:"ttsOnlineUrl"`
+	TTSOnlineModel         string  `json:"ttsOnlineModel"`
+	TTSOnlineVoice         string  `json:"ttsOnlineVoice"`
+	TTSOnlineAPIKey        string  `json:"ttsOnlineApiKey"`
+	TTSCacheEnabled        bool    `json:"ttsCacheEnabled"`
+	TTSCacheMinHits        int     `json:"ttsCacheMinHits"`
+	TTSCacheWindowMin      int     `json:"ttsCacheWindowMin"`
+	TTSCacheTTLHours       int     `json:"ttsCacheTTLHours"`
+	TTSCacheHitExtendHours int     `json:"ttsCacheHitExtendHours"`
+	TTSCacheMaxTTLHours    int     `json:"ttsCacheMaxTTLHours"`
+	PromptFile             string  `json:"promptFile"`
+	ReadyPrompt            bool    `json:"readyPrompt"`
+	WakeWord               string  `json:"wakeWord"`
+	WaitMS                 int     `json:"waitMs"`
+	SilenceMS              int     `json:"silenceMs"`
+	MaxSpeechMS            int     `json:"maxSpeechMs"`
+	VoiceThreshold         float64 `json:"voiceThreshold"`
+	KeywordsThreshold      float64 `json:"keywordsThreshold"`
 
 	IntentMode  string       `json:"intentMode"`
 	IntentRules []IntentRule `json:"intentRules"`
@@ -185,37 +197,43 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 
 func defaultConfig() Config {
 	return Config{
-		KwsDir:                defaultKwsDir,
-		KeywordsFile:          defaultKeywordsFile,
-		AsrDir:                defaultAsrDir,
-		TTSDir:                defaultTTSDir,
-		TTSEngine:             ttsEngineSherpa,
-		PromptFile:            defaultPromptFile,
-		ReadyPrompt:           true,
-		WakeWord:              defaultWakeWord,
-		WaitMS:                defaultWaitMS,
-		SilenceMS:             defaultSilenceMS,
-		MaxSpeechMS:           defaultMaxSpeechMS,
-		VoiceThreshold:        defaultVoiceThreshold,
-		KeywordsThreshold:     defaultKeywordThreshold,
-		IntentMode:            defaultIntentMode,
-		IntentRules:           []IntentRule{},
-		LLMURL:                defaultLLMURL,
-		LLMModel:              defaultLLMModel,
-		LLMTimeoutMS:          defaultLLMTimeoutMS,
-		LLMMaxTools:           defaultLLMMaxTools,
-		LLMMaxSteps:           60,
-		LLMContextTokens:      8192,
-		SpeakerEnabled:        true,
-		SpeakerModel:          defaultSpeakerModel,
-		SpeakerMatchThreshold: 0.70,
-		SpeakerNewThreshold:   0.40,
-		SpeakerMargin:         0.10,
-		SpeakerMinSpeechMS:    2000,
-		MCPAutoRun:            true,
-		MCPServers:            []MCPServerConfig{},
-		SkillsDir:             defaultSkillsDir,
-		SkillsMaxActive:       defaultSkillsMaxActive,
+		KwsDir:                 defaultKwsDir,
+		KeywordsFile:           defaultKeywordsFile,
+		AsrDir:                 defaultAsrDir,
+		TTSDir:                 defaultTTSDir,
+		TTSEngine:              ttsEngineSherpa,
+		TTSCacheEnabled:        true,
+		TTSCacheMinHits:        defaultTTSCacheMinHits,
+		TTSCacheWindowMin:      defaultTTSCacheWindowMin,
+		TTSCacheTTLHours:       defaultTTSCacheTTLHours,
+		TTSCacheHitExtendHours: defaultTTSCacheHitExtendHours,
+		TTSCacheMaxTTLHours:    defaultTTSCacheMaxTTLHours,
+		PromptFile:             defaultPromptFile,
+		ReadyPrompt:            true,
+		WakeWord:               defaultWakeWord,
+		WaitMS:                 defaultWaitMS,
+		SilenceMS:              defaultSilenceMS,
+		MaxSpeechMS:            defaultMaxSpeechMS,
+		VoiceThreshold:         defaultVoiceThreshold,
+		KeywordsThreshold:      defaultKeywordThreshold,
+		IntentMode:             defaultIntentMode,
+		IntentRules:            []IntentRule{},
+		LLMURL:                 defaultLLMURL,
+		LLMModel:               defaultLLMModel,
+		LLMTimeoutMS:           defaultLLMTimeoutMS,
+		LLMMaxTools:            defaultLLMMaxTools,
+		LLMMaxSteps:            60,
+		LLMContextTokens:       8192,
+		SpeakerEnabled:         true,
+		SpeakerModel:           defaultSpeakerModel,
+		SpeakerMatchThreshold:  0.70,
+		SpeakerNewThreshold:    0.40,
+		SpeakerMargin:          0.10,
+		SpeakerMinSpeechMS:     2000,
+		MCPAutoRun:             true,
+		MCPServers:             []MCPServerConfig{},
+		SkillsDir:              defaultSkillsDir,
+		SkillsMaxActive:        defaultSkillsMaxActive,
 	}
 }
 
@@ -316,6 +334,24 @@ func (c *Config) normalize() {
 	}
 	if c.TTSDir == "" {
 		c.TTSDir = defaultTTSDir
+	}
+	if c.TTSCacheMinHits <= 0 {
+		c.TTSCacheMinHits = defaultTTSCacheMinHits
+	}
+	if c.TTSCacheWindowMin <= 0 {
+		c.TTSCacheWindowMin = defaultTTSCacheWindowMin
+	}
+	if c.TTSCacheTTLHours <= 0 {
+		c.TTSCacheTTLHours = defaultTTSCacheTTLHours
+	}
+	if c.TTSCacheHitExtendHours < 0 {
+		c.TTSCacheHitExtendHours = defaultTTSCacheHitExtendHours
+	}
+	if c.TTSCacheMaxTTLHours <= 0 {
+		c.TTSCacheMaxTTLHours = defaultTTSCacheMaxTTLHours
+	}
+	if c.TTSCacheMaxTTLHours < c.TTSCacheTTLHours {
+		c.TTSCacheMaxTTLHours = c.TTSCacheTTLHours
 	}
 	if c.PromptFile == "" {
 		c.PromptFile = defaultPromptFile
@@ -423,6 +459,21 @@ func (c Config) validate() error {
 		if c.TTSOnlineModel == "" || c.TTSOnlineVoice == "" {
 			return fmt.Errorf("在线语音模型和音色不能为空")
 		}
+	}
+	if c.TTSCacheMinHits < 1 || c.TTSCacheMinHits > 20 {
+		return fmt.Errorf("语音缓存触发次数需在 1～20 次之间")
+	}
+	if c.TTSCacheWindowMin < 1 || c.TTSCacheWindowMin > 1440 {
+		return fmt.Errorf("语音缓存统计窗口需在 1～1440 分钟之间")
+	}
+	if c.TTSCacheTTLHours < 1 || c.TTSCacheTTLHours > 8760 {
+		return fmt.Errorf("语音缓存基础有效期需在 1～8760 小时之间")
+	}
+	if c.TTSCacheHitExtendHours < 0 || c.TTSCacheHitExtendHours > 8760 {
+		return fmt.Errorf("语音缓存命中延长需在 0～8760 小时之间")
+	}
+	if c.TTSCacheMaxTTLHours < c.TTSCacheTTLHours || c.TTSCacheMaxTTLHours > 8760 {
+		return fmt.Errorf("语音缓存最长有效期需不小于基础有效期，且不超过 8760 小时")
 	}
 	if c.WaitMS < 1000 || c.WaitMS > 60000 {
 		return fmt.Errorf("等待开口时间需在 1～60 秒之间")

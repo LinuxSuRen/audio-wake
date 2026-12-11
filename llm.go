@@ -278,17 +278,30 @@ func (c *llmClient) endpoint() string {
 	switch {
 	case strings.HasSuffix(base, "/chat/completions"):
 		return base
-	case strings.HasSuffix(base, "/v1"):
+	case hasAPIVersionSuffix(base):
 		return base + "/chat/completions"
 	default:
 		return base + "/v1/chat/completions"
 	}
 }
 
+func hasAPIVersionSuffix(base string) bool {
+	version := base[strings.LastIndex(base, "/")+1:]
+	if len(version) < 2 || version[0] != 'v' {
+		return false
+	}
+	for _, digit := range version[1:] {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *llmClient) models(ctx context.Context) ([]string, error) {
 	base := strings.TrimRight(c.baseURL, "/")
 	base = strings.TrimSuffix(base, "/chat/completions")
-	if !strings.HasSuffix(base, "/v1") {
+	if !hasAPIVersionSuffix(base) {
 		base += "/v1"
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)

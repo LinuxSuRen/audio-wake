@@ -13,8 +13,8 @@ func (a *App) recentSpeechContext(limit int) []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	collected := make([]string, 0, limit)
-	for i := len(a.logs) - 1; i >= 0 && len(collected) < limit; i-- {
-		entry := a.logs[i]
+	for i := len(a.conversation) - 1; i >= 0 && len(collected) < limit; i-- {
+		entry := a.conversation[i]
 		if entry.Kind == "speech" && strings.TrimSpace(entry.Text) != "" {
 			collected = append(collected, entry.Text)
 		}

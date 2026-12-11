@@ -95,3 +95,33 @@ func TestRecentSpeechContextKeepsChronologicalOrder(t *testing.T) {
 		t.Fatalf("recentSpeechContext = %v, want [第二句 第三句]", got)
 	}
 }
+
+func TestConversationAndDiagnosticsAreIndependent(t *testing.T) {
+	app := newApp(defaultConfig(), "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 1)
+	ctx := context.WithValue(context.Background(), speakerTurnKey{}, speakerTurn{
+		Speaker: speakerIdentity{ID: "speaker-a", Name: "张三"}, RequestID: "request-a",
+	})
+	app.logFor(ctx, "speech", "你好")
+	app.log("error", "模型连接测试失败: HTTP 401")
+	app.requestSpokenAnswer(ctx, "你好，有什么可以帮忙？")
+
+	state := app.state()
+	if len(state.Conversation) != 2 || state.Conversation[0].Text != "你好" ||
+		state.Conversation[1].Text != "你好，有什么可以帮忙？" || state.Conversation[1].SpeakerID != "speaker-a" {
+		t.Fatalf("conversation = %+v", state.Conversation)
+	}
+	if len(state.Logs) != 1 || state.Logs[0].Text != "模型连接测试失败: HTTP 401" {
+		t.Fatalf("diagnostic logs = %+v", state.Logs)
+	}
+	app.ClearConversation()
+	if state = app.state(); len(state.Conversation) != 0 || len(state.Logs) != 1 {
+		t.Fatalf("clearing conversation affected diagnostics: %+v", state)
+	}
+	app.logFor(ctx, "speech", "再见")
+	app.ClearLogs()
+	if state = app.state(); len(state.Logs) != 0 || len(state.Conversation) != 1 {
+		t.Fatalf("clearing diagnostics affected conversation: %+v", state)
+	}
+}

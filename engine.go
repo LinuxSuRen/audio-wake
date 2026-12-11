@@ -356,11 +356,7 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 	a.mu.Lock()
 	voicePrompts := a.voicePrompts
 	a.mu.Unlock()
-	synth := &voiceSynthesizer{
-		dir: c.TTSDir, engine: c.TTSEngine, onlineURL: c.TTSOnlineURL,
-		onlineModel: c.TTSOnlineModel, onlineVoice: c.TTSOnlineVoice,
-		onlineAPIKey: c.TTSOnlineAPIKey, log: a.log,
-	}
+	synth := newVoiceSynthesizer(c, a)
 	defer synth.close()
 
 	if err := playReadyPrompt(ctx, c.ReadyPrompt, func() error {
