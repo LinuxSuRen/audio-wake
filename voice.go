@@ -54,7 +54,11 @@ func (a *App) queueSpokenMessage(ctx context.Context, message spokenMessage) {
 	}
 	select {
 	case ch <- message:
+		entry := a.addLogLocked("assistant", message.text)
+		entry.SpeakerID = turn.Speaker.ID
+		entry.SpeakerName = turn.Speaker.Name
 		a.mu.Unlock()
+		a.broadcast()
 	default:
 		a.mu.Unlock()
 		a.log("error", "语音播报队列已满，请查看文字提示")

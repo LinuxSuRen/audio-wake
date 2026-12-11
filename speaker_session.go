@@ -73,8 +73,7 @@ func speakerMemoryStore(configPath, id string) *memoryStore {
 func (a *App) logFor(ctx context.Context, kind, text string) {
 	turn := turnFromContext(ctx)
 	a.mu.Lock()
-	a.addLogLocked(kind, text)
-	entry := &a.logs[len(a.logs)-1]
+	entry := a.addLogLocked(kind, text)
 	entry.SpeakerID = turn.Speaker.ID
 	entry.SpeakerName = turn.Speaker.Name
 	a.mu.Unlock()

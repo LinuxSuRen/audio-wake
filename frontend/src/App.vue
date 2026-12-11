@@ -6,6 +6,7 @@ const config = reactive({});
 const page = ref("front");
 const theme = ref(localStorage.getItem("xiao-pai-theme") || "dark");
 const tab = ref("wake");
+const selectedLLMProvider = ref("");
 const toast = ref("");
 const toastError = ref(false);
 const closed = ref(false);
@@ -18,7 +19,8 @@ const serversError = ref("");
 const recommendations = ref([]);
 const recommendationsError = ref("");
 const models = ref([]);
-const modelsStatus = ref("填写地址和 API Key 后可获取模型列表，也可手动输入模型名称。");
+const manualModel = ref(false);
+const modelsStatus = ref("选择服务商并填写 API Key 后可获取模型列表；自定义服务需填写地址，也可手动输入模型名称。");
 const memory = ref(null);
 const memoryError = ref("");
 const memoryDraft = ref("");
@@ -47,6 +49,15 @@ let toastTimer;
 let events;
 let observer;
 
+const llmProviders = [
+  { id: "qwen", label: "千问（阿里云百炼）", url: "https://maas.qianwenaiapi.com/compatible-mode/v1" },
+  { id: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com" },
+  { id: "zhipu", label: "智谱 AI", url: "https://open.bigmodel.cn/api/paas/v4" },
+  { id: "moonshot", label: "月之暗面（Kimi）", url: "https://api.moonshot.cn/v1" },
+  { id: "siliconflow", label: "硅基流动", url: "https://api.siliconflow.cn/v1" },
+  { id: "openai", label: "OpenAI", url: "https://api.openai.com/v1" },
+];
+const defaultLLMURL = "http://127.0.0.1:8080";
 const tabs = [
   { id: "wake", label: "唤醒与识别" },
   { id: "semantic", label: "语义与模型" },
@@ -55,6 +66,7 @@ const tabs = [
   { id: "files", label: "语音与文件" },
   { id: "speakers", label: "声纹与身份" },
   { id: "memory", label: "个人记忆" },
+  { id: "logs", label: "运行日志" },
 ];
 const statusMeta = {
   idle: ["未启动", "准备就绪"], loading: ["加载模型", "正在加载模型…"],
@@ -64,13 +76,27 @@ const statusMeta = {
   stopping: ["正在停止", "正在停止…"], error: ["出错", "出了点问题"],
 };
 const logMeta = {
-  wake: ["✦", "唤醒"], speech: ["“", "识别"], intent: ["?", "理解"],
+  wake: ["✦", "唤醒"], speech: ["“", "用户"], assistant: ["·", "小派"], intent: ["?", "理解"],
   tool: ["→", "工具"], info: ["·", "状态"], error: ["!", "错误"],
 };
 const status = computed(() => statusMeta[state.value?.status] || statusMeta.idle);
 const locked = computed(() => !state.value || state.value.running || state.value.testing);
 const mcpLocked = computed(() => !state.value || state.value.testing);
+const modelSelection = computed({
+  get() {
+    return !manualModel.value && models.value.includes(config.llmModel) ? config.llmModel : "__manual__";
+  },
+  set(value) {
+    if (value === "__manual__") {
+      manualModel.value = true;
+      return;
+    }
+    config.llmModel = value;
+    manualModel.value = false;
+  },
+});
 const logs = computed(() => (state.value?.logs || []).slice().reverse());
+const conversation = computed(() => (state.value?.conversation || []).slice().reverse());
 const tools = computed(() => state.value?.intent?.tools || []);
 
 function notify(message, error = false) {
@@ -96,6 +122,10 @@ function fillConfig(c) {
     waitSec: c.waitMs / 1000, silenceSec: c.silenceMs / 1000,
     maxSpeechSec: c.maxSpeechMs / 1000, llmTimeoutSec: c.llmTimeoutMs / 1000,
   });
+  const llmURL = (c.llmUrl || "").trim().replace(/\/+$/, "");
+  selectedLLMProvider.value = llmProviders.find((provider) => provider.url.replace(/\/+$/, "") === llmURL)?.id ||
+    (llmURL && llmURL !== defaultLLMURL ? "custom" : "");
+  manualModel.value = models.value.length > 0 && !models.value.includes(c.llmModel);
   if (!wakeDirty.value) wakeWord.value = c.wakeWord || "";
   rules.value = JSON.stringify(c.intentRules || [], null, 2);
   serversRaw.value = JSON.stringify(c.mcpServers || [], null, 2);
@@ -292,6 +322,32 @@ async function saveRawKeyword() {
   }
 }
 
+function selectLLMProvider(id) {
+  const currentURL = (config.llmUrl || "").trim().replace(/\/+$/, "");
+  const provider = llmProviders.find((item) => item.id === id);
+  let nextURL = currentURL;
+  if (provider) {
+    nextURL = provider.url;
+    config.llmUrl = provider.url;
+  } else if (id === "custom") {
+    if (llmProviders.some((item) => item.url.replace(/\/+$/, "") === currentURL)) {
+      nextURL = "";
+      config.llmUrl = "";
+    }
+  } else {
+    selectedLLMProvider.value = "";
+    return;
+  }
+  selectedLLMProvider.value = id;
+  if (nextURL === currentURL) return;
+  config.llmModel = "";
+  config.llmApiKey = "";
+  modelInput("url");
+  modelsStatus.value = id === "custom"
+    ? "请填写自定义模型服务地址和对应的 API Key。"
+    : "服务商已切换，请填写对应的 API Key 后获取模型列表。";
+}
+
 function modelInput(key) {
   if (key === "key") modelKeyEditedFor = (config.llmUrl || "").trim();
   modelRequest++;
@@ -321,6 +377,7 @@ async function loadModels() {
     });
     if (request !== modelRequest) return;
     models.value = data.models;
+    manualModel.value = !models.value.includes(config.llmModel);
     modelsStatus.value = data.models.length ? `已获取 ${data.models.length} 个模型，可选择或手动输入。` : "服务未返回模型，可手动输入模型名称。";
   } catch (err) {
     if (request !== modelRequest) return;
@@ -471,7 +528,7 @@ watch(theme, value => {
   localStorage.setItem("xiao-pai-theme", value);
 }, { immediate: true });
 
-watch(logs, () => nextTick(resizeLogs));
+watch(conversation, () => nextTick(resizeLogs));
 watch(page, () => nextTick(resizeLogs));
 
 onMounted(async () => {
@@ -522,13 +579,13 @@ onBeforeUnmount(() => {
           <div class="mic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"></path></svg></div>
         </div>
         <div class="hero-copy"><div class="eyebrow">唤醒词</div><h2>{{ status[1] }}</h2><p>{{ state?.statusTip || '点击「开始监听」，说唤醒词。' }}</p></div>
-        <div class="hero-actions"><button class="ghost" :disabled="locked || busyAction" @click="action('/api/prompt', '提示音已播放')">试听提示音</button><button class="ghost" @click="action('/api/logs/clear', '显示记录已清空')">清空记录</button></div>
+        <div class="hero-actions"><button class="ghost" :disabled="locked || busyAction" @click="action('/api/prompt', '提示音已播放')">试听提示音</button><button class="ghost" @click="action('/api/conversation/clear', '显示记录已清空')">清空记录</button></div>
       </section>
       <section class="card logs-card">
-        <div class="card-head"><div><h2>对话记录</h2><p class="sub">最新在前，显示最近 10 条；向下滚动查看历史。清空仅影响显示。</p></div><span class="badge">{{ logs.length }}</span></div>
+        <div class="card-head"><div><h2>对话记录</h2><p class="sub">最新在前，显示最近 10 条；向下滚动查看历史。清空仅影响显示。</p></div><span class="badge">{{ conversation.length }}</span></div>
         <div ref="logsElement" class="logs">
-          <div v-if="!logs.length" class="empty"><div class="empty-icon">···</div><p>还没有记录</p><span>开始监听并说「小派」试试</span></div>
-          <div v-for="log in logs" :key="log.id" class="log-item" :class="log.kind">
+          <div v-if="!conversation.length" class="empty"><div class="empty-icon">···</div><p>还没有记录</p><span>开始监听并说「小派」试试</span></div>
+          <div v-for="log in conversation" :key="log.id" class="log-item" :class="log.kind">
             <div class="log-icon">{{ (logMeta[log.kind] || logMeta.info)[0] }}</div>
             <div class="log-body"><div class="log-meta"><span class="log-kind">{{ (logMeta[log.kind] || logMeta.info)[1] }}</span><span v-if="log.speakerName">{{ log.speakerName }}<template v-if="log.speakerId"> · {{ log.speakerId.slice(0, 8) }}</template></span><span>{{ log.time }}</span></div><div class="log-text">{{ log.text }}</div></div>
           </div>
@@ -563,8 +620,9 @@ onBeforeUnmount(() => {
           <section class="card"><div class="card-head"><div><h2>语义理解与大模型</h2><p class="sub">选择意图解析方式并配置模型服务</p></div></div>
             <fieldset class="semantic-grid" :disabled="locked">
               <label class="wide">意图解析方式<select v-model="config.intentMode"><option value="hybrid">规则优先，大模型兜底</option><option value="rules">仅规则（快速、离线）</option><option value="llm">仅大模型</option><option value="off">关闭</option></select></label>
-              <label>模型地址<input v-model="config.llmUrl" spellcheck="false" placeholder="http://127.0.0.1:8080" @input="modelInput('url')" @change="modelChanged('url')"></label>
-              <label>模型名称<input v-model="config.llmModel" list="models" spellcheck="false" placeholder="选择或输入模型名称"><datalist id="models"><option v-for="model in models" :key="model" :value="model"></option></datalist></label>
+              <label>模型服务商<select v-model="selectedLLMProvider" @change="selectLLMProvider($event.target.value)"><option value="" disabled>请选择服务商</option><option v-for="provider in llmProviders" :key="provider.id" :value="provider.id">{{ provider.label }}</option><option value="custom">自定义服务</option></select></label>
+              <label v-if="selectedLLMProvider === 'custom'">模型服务地址<input v-model="config.llmUrl" type="url" spellcheck="false" placeholder="https://example.com/v1" @input="modelInput('url')" @change="modelChanged('url')"></label>
+              <label>模型名称<select v-if="models.length" v-model="modelSelection"><option v-for="model in models" :key="model" :value="model">{{ model }}</option><option value="__manual__">手动输入模型名称</option></select><input v-if="!models.length || modelSelection === '__manual__'" v-model="config.llmModel" autocomplete="off" name="llm-model" spellcheck="false" placeholder="选择或输入模型名称"></label>
               <label>API Key（在线服务）<input v-model="config.llmApiKey" type="password" autocomplete="off" placeholder="本地服务留空" @input="modelInput('key')" @change="modelChanged('key')"></label>
               <label>超时<span class="input-unit"><input v-model.number="config.llmTimeoutSec" type="number" min="1" max="120"><em>秒</em></span></label>
               <label>单次搜索返回数<input v-model.number="config.llmMaxTools" type="number" min="1" max="64"></label>
@@ -679,6 +737,18 @@ onBeforeUnmount(() => {
             </template>
             <div class="semantic-actions"><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(true, false)">清空长期记忆</button><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(false, true)">清空历史</button><button class="ghost" :disabled="locked || busyAction" @click="clearMemory(true, true)">全部清空</button></div>
             <p class="hint">前台“清空记录”只清空显示；这里的清除不影响外部备份和已发送给服务商的数据。</p>
+          </section>
+        </div>
+        <div v-show="tab === 'logs'" id="panel-logs" class="side" role="tabpanel" aria-labelledby="tab-logs" tabindex="0">
+          <section class="card">
+            <div class="card-head"><div><h2>运行日志</h2><p class="sub">运行状态和故障详情，仅保留本次运行的最近 200 条。</p></div><button class="ghost" @click="action('/api/logs/clear', '运行日志已清空')">清空日志</button></div>
+            <div class="logs" style="max-height: 32rem">
+              <p v-if="!logs.length" class="hint">暂无运行日志。</p>
+              <div v-for="log in logs" :key="log.id" class="log-item" :class="log.kind">
+                <div class="log-icon">{{ (logMeta[log.kind] || logMeta.info)[0] }}</div>
+                <div class="log-body"><div class="log-meta"><span class="log-kind">{{ (logMeta[log.kind] || logMeta.info)[1] }}</span><span>{{ log.time }}</span></div><div class="log-text">{{ log.text }}</div></div>
+              </div>
+            </div>
           </section>
         </div>
       </div>
