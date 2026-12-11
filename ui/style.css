@@ -49,7 +49,7 @@ html[data-theme="light"] {
   --overlay: rgba(31, 42, 68, 0.04);
   --overlay-strong: rgba(31, 42, 68, 0.07);
   --field: #ffffff;
-  --toast-bg: #fffffff5;
+  --toast-bg: #ffffff;
   --scroll-thumb: rgba(31, 42, 68, 0.18);
   --divider: #f0f3f7;
   --ghost-icon: rgba(31, 42, 68, 0.2);
@@ -231,11 +231,6 @@ fieldset:disabled {
 
 [hidden] {
   display: none !important;
-}
-
-.settings-layout {
-  max-width: 900px;
-  margin: 0 auto;
 }
 
 .mcp-server {
@@ -890,6 +885,96 @@ fieldset:disabled {
   white-space: nowrap;
 }
 
+#panel-skills {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+#panel-skills .tool-item {
+  flex-wrap: wrap;
+}
+
+#panel-skills .tool-item code {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+#panel-skills .tool-item:not(.skill-item) span {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.skill-item .skill-description {
+  flex: 1 1 8rem;
+  min-width: 0;
+}
+
+.skill-item .skill-bytes,
+.skill-item .skill-detail-button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.skill-detail-button {
+  padding: 0;
+  color: var(--mint);
+  background: none;
+  font-size: inherit;
+}
+
+.skill-detail-button:hover {
+  text-decoration: underline;
+}
+
+.skill-detail-button:focus-visible {
+  outline: 2px solid var(--mint);
+  outline-offset: 3px;
+}
+
+.skill-dialog {
+  width: min(560px, calc(100% - 32px));
+  max-height: min(70vh, 640px);
+  margin: auto;
+  padding: 20px;
+  overflow: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  background: var(--card-solid);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.skill-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
+  backdrop-filter: blur(3px);
+}
+
+.skill-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.skill-dialog-head h2 {
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+}
+
+.skill-dialog-description {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .log-item.intent .log-icon {
   color: var(--blue);
   background: rgba(138, 180, 255, 0.14);
@@ -1018,8 +1103,8 @@ footer {
   padding: 12px 18px;
   border-radius: 12px;
   border: 1px solid var(--line-strong);
-  background: rgba(22, 30, 41, 0.96);
-  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.45);
+  background: var(--toast-bg);
+  box-shadow: var(--shadow);
   color: var(--text);
   font-size: 13.5px;
   opacity: 0;
@@ -1035,7 +1120,7 @@ footer {
 
 .toast.error {
   border-color: color-mix(in srgb, var(--red) 40%, transparent);
-  color: #c95050;
+  color: var(--red);
 }
 
 @keyframes ripple {

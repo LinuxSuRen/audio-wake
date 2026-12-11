@@ -47,5 +47,8 @@
   "speakerMargin": 0.1,
   "speakerMinSpeechMs": 2000,
   "mcpAutoRun": true,
-  "mcpServers": []
+  "mcpServers": [],
+  "skillsEnabled": false,
+  "skillsDir": "skills",
+  "skillsMaxActive": 1
 }

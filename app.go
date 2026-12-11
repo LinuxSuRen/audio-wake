@@ -62,6 +62,9 @@ type App struct {
 	voicePrompts chan spokenMessage
 	intentLastAt time.Time
 	memory       *memoryStore
+
+	skillsMu sync.RWMutex
+	skills   skillsCatalog
 }
 
 func newApp(cfg Config, cfgPath string) *App {
@@ -75,6 +78,7 @@ func newApp(cfg Config, cfgPath string) *App {
 		keywordRaw: readKeywordFile(cfg.KeywordsFile),
 		intent:     IntentStatus{Tools: []ToolInfo{}},
 		memory:     newMemoryStore(cfgPath),
+		skills:     scanSkills(cfg.SkillsDir),
 	}
 }
 
@@ -123,6 +127,7 @@ func (a *App) Start() error {
 	a.addLogLocked("info", "正在启动…")
 	a.mu.Unlock()
 	a.broadcast()
+	a.reloadSkills()
 	if cfg.IntentEnabled() {
 		go a.runIntentWorker(intentCtx, cfg, intentJobs, intentDone)
 	}
@@ -216,6 +221,7 @@ func (a *App) UpdateConfig(c Config) error {
 	if err != nil {
 		return fmt.Errorf("保存设置失败: %w", err)
 	}
+	a.reloadSkills()
 	a.broadcast()
 	return nil
 }
@@ -460,6 +466,8 @@ func (a *App) routes(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/stop", a.handleStop)
 	mux.HandleFunc("/api/settings", a.handleSettings)
 	mux.HandleFunc("/api/mcp/config", a.handleMCPConfig)
+	mux.HandleFunc("/api/skills", a.handleSkills)
+	mux.HandleFunc("/api/skills/refresh", a.handleSkillsRefresh)
 	mux.HandleFunc("/api/keywords", a.handleKeywords)
 	mux.HandleFunc("/api/keywords/raw", a.handleRawKeywords)
 	mux.HandleFunc("/api/prompt", a.handlePrompt)
@@ -590,6 +598,43 @@ func (a *App) handleMCPConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := a.state().Config
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "mcpServers": cfg.MCPServers, "mcpAutoRun": cfg.MCPAutoRun,
+	})
+}
+
+func (a *App) handleSkills(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 GET"))
+		return
+	}
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	catalog := a.skillsSnapshot()
+	writeJSON(w, http.StatusOK, skillsState{
+		Enabled: cfg.SkillsEnabled, Dir: catalog.Dir, MaxActive: cfg.SkillsMaxActive,
+		Skills: catalog.Skills, Errors: catalog.Errors,
+	})
+}
+
+func (a *App) handleSkillsRefresh(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	catalog := a.reloadSkills()
+	msg := fmt.Sprintf("Skills 已重新扫描：%d 个可用", len(catalog.Skills))
+	if len(catalog.Errors) > 0 {
+		msg += fmt.Sprintf("，%d 个无效，详情见列表", len(catalog.Errors))
+	}
+	if !cfg.SkillsEnabled {
+		msg = "Skills 未启用；已重新扫描目录。"
+	}
+	writeJSON(w, http.StatusOK, skillsState{
+		Enabled: cfg.SkillsEnabled, Dir: catalog.Dir, MaxActive: cfg.SkillsMaxActive,
+		Skills: catalog.Skills, Errors: catalog.Errors, Message: msg,
 	})
 }
 
