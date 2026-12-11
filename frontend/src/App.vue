@@ -31,6 +31,8 @@ const history = ref([]);
 const historyMore = ref(false);
 const skillsInfo = ref(null);
 const skillsError = ref("");
+const selectedSkill = ref(null);
+const skillDialog = ref(null);
 const logsElement = ref(null);
 const wakeDirty = ref(false);
 const rawDirty = ref(false);
@@ -194,6 +196,19 @@ async function loadSkills() {
 async function refreshSkills() {
   const data = await action("/api/skills/refresh", (result) => result.message);
   if (data) skillsInfo.value = data;
+}
+
+function showSkillDetails(skill) {
+  selectedSkill.value = skill;
+  nextTick(() => skillDialog.value?.showModal());
+}
+
+function closeSkillDetails() {
+  skillDialog.value?.close();
+}
+
+function clearSelectedSkill() {
+  selectedSkill.value = null;
 }
 
 function recommendationAdded(item) {
@@ -603,7 +618,7 @@ onBeforeUnmount(() => {
             <div class="semantic-actions"><button class="ghost" :disabled="busyAction" @click="refreshSkills">重新扫描</button><span class="hint">读取已保存的目录；修改目录或启用状态请保存后重新开始监听。</span></div>
             <p v-if="skillsError" class="hint">{{ skillsError }}</p>
             <p v-if="skillsInfo && !skillsInfo.skills.length" class="hint">目录中没有可用 Skill。</p>
-            <div v-for="skill in skillsInfo?.skills || []" :key="skill.name" class="tool-item"><code>{{ skill.name }}</code><span>{{ skill.description }}</span><span>{{ skill.bytes }} 字节</span></div>
+            <div v-for="skill in skillsInfo?.skills || []" :key="skill.name" class="tool-item skill-item"><code>{{ skill.name }}</code><span class="skill-description">{{ skill.description }}</span><span class="skill-bytes">{{ skill.bytes }} 字节</span><button class="skill-detail-button" type="button" @click="showSkillDetails(skill)">详情</button></div>
             <div v-for="item in skillsInfo?.errors || []" :key="item.path + item.error" class="tool-item"><code>{{ item.path }}</code><span>{{ item.error }}</span></div>
             <p v-if="skillsInfo?.errors?.length" class="hint">无效 Skill 不会被静默加载；修正后点击「重新扫描」。监听中的后续请求会自动使用新清单。</p>
           </section>
@@ -661,5 +676,14 @@ onBeforeUnmount(() => {
     </main>
     <footer><span>本地优先 · sherpa-onnx + PortAudio + MCP</span><button class="text-btn" :disabled="state?.status === 'stopping'" @click="async () => { if (confirm('确定要退出小派吗？正在监听也会停止。')) { if (await action('/api/quit', '已退出')) closed = true; } }">退出应用</button></footer>
   </div>
+  <dialog ref="skillDialog" class="skill-dialog" @close="clearSelectedSkill">
+    <template v-if="selectedSkill">
+      <div class="skill-dialog-head">
+        <h2>{{ selectedSkill.name }}</h2>
+        <button class="ghost" type="button" autofocus @click="closeSkillDetails">关闭</button>
+      </div>
+      <p class="skill-dialog-description">{{ selectedSkill.description }}</p>
+    </template>
+  </dialog>
   <div :class="['toast', { show: toast, error: toastError }]">{{ toast }}</div>
 </template>

@@ -62,6 +62,19 @@ go run .
 从源码构建需要 Node.js 22 和 npm；修改前端后重新执行 `npm run build --prefix frontend`。
 前端资源嵌入二进制，运行发布包不需要 Node.js 或联网加载 UI。
 
+### 前端开发模式
+
+频繁改前端时不必每次重新构建，可用 Vite 开发服务器热更新：
+
+```bash
+go run .            # 启动后端（默认 127.0.0.1:8765）
+npm run dev --prefix frontend
+```
+
+开发服务器把 `/api` 代理到后端。后端端口被占漂移到其他端口时，
+用环境变量注入实际地址再启动：`VITE_API_PORT=xxxxx npm run dev --prefix frontend`，
+或 `VITE_API_TARGET=http://127.0.0.1:xxxxx`（也可写入 `frontend/.env.development`）。
+
 ### 品牌资源
 
 logo 的唯一源文件是 `docs/logo.svg`；`docs/logo.png`（512，og:image）和 `docs/logo-180.png`
