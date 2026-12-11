@@ -28,32 +28,34 @@ const maskedTTSAPIKey = "********"
 
 // State 是前端通过 /api/state 和 SSE 拿到的完整界面状态。
 type State struct {
-	Running    bool         `json:"running"`
-	Testing    bool         `json:"testing"`
-	Status     string       `json:"status"`
-	Config     Config       `json:"config"`
-	Logs       []LogEntry   `json:"logs"`
-	Keywords   string       `json:"keywords"`
-	KeywordRaw string       `json:"keywordRaw"`
-	StatusTip  string       `json:"statusTip"`
-	Intent     IntentStatus `json:"intent"`
+	Running      bool         `json:"running"`
+	Testing      bool         `json:"testing"`
+	Status       string       `json:"status"`
+	Config       Config       `json:"config"`
+	Logs         []LogEntry   `json:"logs"`
+	Conversation []LogEntry   `json:"conversation"`
+	Keywords     string       `json:"keywords"`
+	KeywordRaw   string       `json:"keywordRaw"`
+	StatusTip    string       `json:"statusTip"`
+	Intent       IntentStatus `json:"intent"`
 }
 
 type App struct {
-	mu         sync.Mutex
-	cfg        Config
-	cfgPath    string
-	status     string
-	running    bool
-	testing    bool
-	cancel     context.CancelFunc
-	done       chan struct{}
-	logs       []LogEntry
-	nextLog    int64
-	subs       map[chan []byte]struct{}
-	quit       chan struct{}
-	keywords   string
-	keywordRaw string
+	mu           sync.Mutex
+	cfg          Config
+	cfgPath      string
+	status       string
+	running      bool
+	testing      bool
+	cancel       context.CancelFunc
+	done         chan struct{}
+	logs         []LogEntry
+	conversation []LogEntry
+	nextLog      int64
+	subs         map[chan []byte]struct{}
+	quit         chan struct{}
+	keywords     string
+	keywordRaw   string
 
 	intent       IntentStatus
 	intentCh     chan intentRequest
@@ -62,6 +64,9 @@ type App struct {
 	voicePrompts chan spokenMessage
 	intentLastAt time.Time
 	memory       *memoryStore
+
+	skillsMu sync.RWMutex
+	skills   skillsCatalog
 }
 
 func newApp(cfg Config, cfgPath string) *App {
@@ -75,6 +80,7 @@ func newApp(cfg Config, cfgPath string) *App {
 		keywordRaw: readKeywordFile(cfg.KeywordsFile),
 		intent:     IntentStatus{Tools: []ToolInfo{}},
 		memory:     newMemoryStore(cfgPath),
+		skills:     scanSkills(cfg.SkillsDir),
 	}
 }
 
@@ -123,6 +129,7 @@ func (a *App) Start() error {
 	a.addLogLocked("info", "正在启动…")
 	a.mu.Unlock()
 	a.broadcast()
+	a.reloadSkills()
 	if cfg.IntentEnabled() {
 		go a.runIntentWorker(intentCtx, cfg, intentJobs, intentDone)
 	}
@@ -216,6 +223,7 @@ func (a *App) UpdateConfig(c Config) error {
 	if err != nil {
 		return fmt.Errorf("保存设置失败: %w", err)
 	}
+	a.reloadSkills()
 	a.broadcast()
 	return nil
 }
@@ -348,6 +356,13 @@ func (a *App) ClearLogs() {
 	a.broadcast()
 }
 
+func (a *App) ClearConversation() {
+	a.mu.Lock()
+	a.conversation = nil
+	a.mu.Unlock()
+	a.broadcast()
+}
+
 func (a *App) setStatus(status string) {
 	a.mu.Lock()
 	if a.status == status {
@@ -366,22 +381,30 @@ func (a *App) log(kind, text string) {
 	a.broadcast()
 }
 
-func (a *App) addLogLocked(kind, text string) {
+func (a *App) addLogLocked(kind, text string) *LogEntry {
 	a.nextLog++
-	a.logs = append(a.logs, LogEntry{
+	entry := LogEntry{
 		ID:   a.nextLog,
 		Time: time.Now().Format("15:04:05"),
 		Kind: kind,
 		Text: text,
-	})
-	if len(a.logs) > 200 {
-		a.logs = append([]LogEntry(nil), a.logs[len(a.logs)-200:]...)
 	}
+	target := &a.logs
+	if kind == "speech" || kind == "assistant" {
+		target = &a.conversation
+	}
+	*target = append(*target, entry)
+	if len(*target) > 200 {
+		*target = append([]LogEntry(nil), (*target)[len(*target)-200:]...)
+	}
+	return &(*target)[len(*target)-1]
 }
 
 func (a *App) stateLocked() State {
 	logs := make([]LogEntry, len(a.logs))
 	copy(logs, a.logs)
+	conversation := make([]LogEntry, len(a.conversation))
+	copy(conversation, a.conversation)
 	tip := statusTips[a.status]
 	intent := a.intent
 	intent.Tools = append([]ToolInfo{}, a.intent.Tools...)
@@ -390,15 +413,16 @@ func (a *App) stateLocked() State {
 		cfg.TTSOnlineAPIKey = maskedTTSAPIKey
 	}
 	return State{
-		Running:    a.running,
-		Testing:    a.testing,
-		Status:     a.status,
-		Config:     cfg,
-		Logs:       logs,
-		Keywords:   a.keywords,
-		KeywordRaw: a.keywordRaw,
-		StatusTip:  tip,
-		Intent:     intent,
+		Running:      a.running,
+		Testing:      a.testing,
+		Status:       a.status,
+		Config:       cfg,
+		Logs:         logs,
+		Conversation: conversation,
+		Keywords:     a.keywords,
+		KeywordRaw:   a.keywordRaw,
+		StatusTip:    tip,
+		Intent:       intent,
 	}
 }
 
@@ -460,6 +484,8 @@ func (a *App) routes(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/stop", a.handleStop)
 	mux.HandleFunc("/api/settings", a.handleSettings)
 	mux.HandleFunc("/api/mcp/config", a.handleMCPConfig)
+	mux.HandleFunc("/api/skills", a.handleSkills)
+	mux.HandleFunc("/api/skills/refresh", a.handleSkillsRefresh)
 	mux.HandleFunc("/api/keywords", a.handleKeywords)
 	mux.HandleFunc("/api/keywords/raw", a.handleRawKeywords)
 	mux.HandleFunc("/api/prompt", a.handlePrompt)
@@ -474,6 +500,7 @@ func (a *App) routes(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/mcp/refresh", a.handleMCPRefresh)
 	mux.HandleFunc("/api/mcp/recommendations", a.handleMCPRecommendations)
 	mux.HandleFunc("/api/logs/clear", a.handleClearLogs)
+	mux.HandleFunc("/api/conversation/clear", a.handleClearConversation)
 	mux.HandleFunc("/api/quit", a.handleQuit)
 	mux.Handle("/", ui)
 	return noCache(mux)
@@ -553,7 +580,11 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) {
 	if !requirePost(w, r) {
 		return
 	}
-	cfg := Config{ReadyPrompt: true}
+	cfg := Config{
+		ReadyPrompt:            true,
+		TTSCacheEnabled:        true,
+		TTSCacheHitExtendHours: defaultTTSCacheHitExtendHours,
+	}
 	if !decodeJSON(w, r, &cfg) {
 		return
 	}
@@ -586,6 +617,43 @@ func (a *App) handleMCPConfig(w http.ResponseWriter, r *http.Request) {
 	cfg := a.state().Config
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "mcpServers": cfg.MCPServers, "mcpAutoRun": cfg.MCPAutoRun,
+	})
+}
+
+func (a *App) handleSkills(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 GET"))
+		return
+	}
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	catalog := a.skillsSnapshot()
+	writeJSON(w, http.StatusOK, skillsState{
+		Enabled: cfg.SkillsEnabled, Dir: catalog.Dir, MaxActive: cfg.SkillsMaxActive,
+		Skills: catalog.Skills, Errors: catalog.Errors,
+	})
+}
+
+func (a *App) handleSkillsRefresh(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	a.mu.Lock()
+	cfg := a.cfg
+	a.mu.Unlock()
+	catalog := a.reloadSkills()
+	msg := fmt.Sprintf("Skills 已重新扫描：%d 个可用", len(catalog.Skills))
+	if len(catalog.Errors) > 0 {
+		msg += fmt.Sprintf("，%d 个无效，详情见列表", len(catalog.Errors))
+	}
+	if !cfg.SkillsEnabled {
+		msg = "Skills 未启用；已重新扫描目录。"
+	}
+	writeJSON(w, http.StatusOK, skillsState{
+		Enabled: cfg.SkillsEnabled, Dir: catalog.Dir, MaxActive: cfg.SkillsMaxActive,
+		Skills: catalog.Skills, Errors: catalog.Errors, Message: msg,
 	})
 }
 
@@ -875,6 +943,14 @@ func (a *App) handleClearLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.ClearLogs()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (a *App) handleClearConversation(w http.ResponseWriter, r *http.Request) {
+	if !requirePost(w, r) {
+		return
+	}
+	a.ClearConversation()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

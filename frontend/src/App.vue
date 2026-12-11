@@ -6,6 +6,7 @@ const config = reactive({});
 const page = ref("front");
 const theme = ref(localStorage.getItem("xiao-pai-theme") || "dark");
 const tab = ref("wake");
+const selectedLLMProvider = ref("");
 const toast = ref("");
 const toastError = ref(false);
 const closed = ref(false);
@@ -18,7 +19,8 @@ const serversError = ref("");
 const recommendations = ref([]);
 const recommendationsError = ref("");
 const models = ref([]);
-const modelsStatus = ref("填写地址和 API Key 后可获取模型列表，也可手动输入模型名称。");
+const manualModel = ref(false);
+const modelsStatus = ref("选择服务商并填写 API Key 后可获取模型列表；自定义服务需填写地址，也可手动输入模型名称。");
 const memory = ref(null);
 const memoryError = ref("");
 const memoryDraft = ref("");
@@ -29,6 +31,10 @@ const selectedSpeaker = ref("legacy");
 const profileNames = reactive({});
 const history = ref([]);
 const historyMore = ref(false);
+const skillsInfo = ref(null);
+const skillsError = ref("");
+const selectedSkill = ref(null);
+const skillDialog = ref(null);
 const logsElement = ref(null);
 const wakeDirty = ref(false);
 const rawDirty = ref(false);
@@ -43,13 +49,24 @@ let toastTimer;
 let events;
 let observer;
 
+const llmProviders = [
+  { id: "qwen", label: "千问（阿里云百炼）", url: "https://maas.qianwenaiapi.com/compatible-mode/v1" },
+  { id: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com" },
+  { id: "zhipu", label: "智谱 AI", url: "https://open.bigmodel.cn/api/paas/v4" },
+  { id: "moonshot", label: "月之暗面（Kimi）", url: "https://api.moonshot.cn/v1" },
+  { id: "siliconflow", label: "硅基流动", url: "https://api.siliconflow.cn/v1" },
+  { id: "openai", label: "OpenAI", url: "https://api.openai.com/v1" },
+];
+const defaultLLMURL = "http://127.0.0.1:8080";
 const tabs = [
   { id: "wake", label: "唤醒与识别" },
   { id: "semantic", label: "语义与模型" },
   { id: "mcp", label: "MCP 工具" },
+  { id: "skills", label: "Skills" },
   { id: "files", label: "语音与文件" },
   { id: "speakers", label: "声纹与身份" },
   { id: "memory", label: "个人记忆" },
+  { id: "logs", label: "运行日志" },
 ];
 const statusMeta = {
   idle: ["未启动", "准备就绪"], loading: ["加载模型", "正在加载模型…"],
@@ -59,13 +76,27 @@ const statusMeta = {
   stopping: ["正在停止", "正在停止…"], error: ["出错", "出了点问题"],
 };
 const logMeta = {
-  wake: ["✦", "唤醒"], speech: ["“", "识别"], intent: ["?", "理解"],
+  wake: ["✦", "唤醒"], speech: ["“", "用户"], assistant: ["·", "小派"], intent: ["?", "理解"],
   tool: ["→", "工具"], info: ["·", "状态"], error: ["!", "错误"],
 };
 const status = computed(() => statusMeta[state.value?.status] || statusMeta.idle);
 const locked = computed(() => !state.value || state.value.running || state.value.testing);
 const mcpLocked = computed(() => !state.value || state.value.testing);
+const modelSelection = computed({
+  get() {
+    return !manualModel.value && models.value.includes(config.llmModel) ? config.llmModel : "__manual__";
+  },
+  set(value) {
+    if (value === "__manual__") {
+      manualModel.value = true;
+      return;
+    }
+    config.llmModel = value;
+    manualModel.value = false;
+  },
+});
 const logs = computed(() => (state.value?.logs || []).slice().reverse());
+const conversation = computed(() => (state.value?.conversation || []).slice().reverse());
 const tools = computed(() => state.value?.intent?.tools || []);
 
 function notify(message, error = false) {
@@ -91,6 +122,10 @@ function fillConfig(c) {
     waitSec: c.waitMs / 1000, silenceSec: c.silenceMs / 1000,
     maxSpeechSec: c.maxSpeechMs / 1000, llmTimeoutSec: c.llmTimeoutMs / 1000,
   });
+  const llmURL = (c.llmUrl || "").trim().replace(/\/+$/, "");
+  selectedLLMProvider.value = llmProviders.find((provider) => provider.url.replace(/\/+$/, "") === llmURL)?.id ||
+    (llmURL && llmURL !== defaultLLMURL ? "custom" : "");
+  manualModel.value = models.value.length > 0 && !models.value.includes(c.llmModel);
   if (!wakeDirty.value) wakeWord.value = c.wakeWord || "";
   rules.value = JSON.stringify(c.intentRules || [], null, 2);
   serversRaw.value = JSON.stringify(c.mcpServers || [], null, 2);
@@ -179,6 +214,33 @@ async function loadRecommendations() {
   }
 }
 
+async function loadSkills() {
+  try {
+    skillsInfo.value = await api("/api/skills");
+    skillsError.value = "";
+  } catch (err) {
+    skillsError.value = err.message;
+  }
+}
+
+async function refreshSkills() {
+  const data = await action("/api/skills/refresh", (result) => result.message);
+  if (data) skillsInfo.value = data;
+}
+
+function showSkillDetails(skill) {
+  selectedSkill.value = skill;
+  nextTick(() => skillDialog.value?.showModal());
+}
+
+function closeSkillDetails() {
+  skillDialog.value?.close();
+}
+
+function clearSelectedSkill() {
+  selectedSkill.value = null;
+}
+
 function recommendationAdded(item) {
   return servers.value.some((server) => (server.args || []).includes(item.package));
 }
@@ -235,6 +297,7 @@ async function save() {
       rulesDirty.value = false;
       serversDirty.value = false;
       fillConfig(data.config);
+      if (tab.value === "skills") loadSkills();
     }
   } catch (err) {
     notify(err.message, true);
@@ -257,6 +320,32 @@ async function saveRawKeyword() {
     wakeDirty.value = false;
     rawDirty.value = false;
   }
+}
+
+function selectLLMProvider(id) {
+  const currentURL = (config.llmUrl || "").trim().replace(/\/+$/, "");
+  const provider = llmProviders.find((item) => item.id === id);
+  let nextURL = currentURL;
+  if (provider) {
+    nextURL = provider.url;
+    config.llmUrl = provider.url;
+  } else if (id === "custom") {
+    if (llmProviders.some((item) => item.url.replace(/\/+$/, "") === currentURL)) {
+      nextURL = "";
+      config.llmUrl = "";
+    }
+  } else {
+    selectedLLMProvider.value = "";
+    return;
+  }
+  selectedLLMProvider.value = id;
+  if (nextURL === currentURL) return;
+  config.llmModel = "";
+  config.llmApiKey = "";
+  modelInput("url");
+  modelsStatus.value = id === "custom"
+    ? "请填写自定义模型服务地址和对应的 API Key。"
+    : "服务商已切换，请填写对应的 API Key 后获取模型列表。";
 }
 
 function modelInput(key) {
@@ -288,6 +377,7 @@ async function loadModels() {
     });
     if (request !== modelRequest) return;
     models.value = data.models;
+    manualModel.value = !models.value.includes(config.llmModel);
     modelsStatus.value = data.models.length ? `已获取 ${data.models.length} 个模型，可选择或手动输入。` : "服务未返回模型，可手动输入模型名称。";
   } catch (err) {
     if (request !== modelRequest) return;
@@ -364,6 +454,7 @@ function selectTab(id) {
   tab.value = id;
   if (id === "speakers" || id === "memory") loadSpeakers();
   if (id === "mcp") loadRecommendations();
+  if (id === "skills") loadSkills();
   if (id === "memory") loadMemory();
 }
 
@@ -437,7 +528,7 @@ watch(theme, value => {
   localStorage.setItem("xiao-pai-theme", value);
 }, { immediate: true });
 
-watch(logs, () => nextTick(resizeLogs));
+watch(conversation, () => nextTick(resizeLogs));
 watch(page, () => nextTick(resizeLogs));
 
 onMounted(async () => {
@@ -488,13 +579,13 @@ onBeforeUnmount(() => {
           <div class="mic"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v3M8.5 21h7"></path></svg></div>
         </div>
         <div class="hero-copy"><div class="eyebrow">唤醒词</div><h2>{{ status[1] }}</h2><p>{{ state?.statusTip || '点击「开始监听」，说唤醒词。' }}</p></div>
-        <div class="hero-actions"><button class="ghost" :disabled="locked || busyAction" @click="action('/api/prompt', '提示音已播放')">试听提示音</button><button class="ghost" @click="action('/api/logs/clear', '显示记录已清空')">清空记录</button></div>
+        <div class="hero-actions"><button class="ghost" :disabled="locked || busyAction" @click="action('/api/prompt', '提示音已播放')">试听提示音</button><button class="ghost" @click="action('/api/conversation/clear', '显示记录已清空')">清空记录</button></div>
       </section>
       <section class="card logs-card">
-        <div class="card-head"><div><h2>对话记录</h2><p class="sub">最新在前，显示最近 10 条；向下滚动查看历史。清空仅影响显示。</p></div><span class="badge">{{ logs.length }}</span></div>
+        <div class="card-head"><div><h2>对话记录</h2><p class="sub">最新在前，显示最近 10 条；向下滚动查看历史。清空仅影响显示。</p></div><span class="badge">{{ conversation.length }}</span></div>
         <div ref="logsElement" class="logs">
-          <div v-if="!logs.length" class="empty"><div class="empty-icon">···</div><p>还没有记录</p><span>开始监听并说「小派」试试</span></div>
-          <div v-for="log in logs" :key="log.id" class="log-item" :class="log.kind">
+          <div v-if="!conversation.length" class="empty"><div class="empty-icon">···</div><p>还没有记录</p><span>开始监听并说「小派」试试</span></div>
+          <div v-for="log in conversation" :key="log.id" class="log-item" :class="log.kind">
             <div class="log-icon">{{ (logMeta[log.kind] || logMeta.info)[0] }}</div>
             <div class="log-body"><div class="log-meta"><span class="log-kind">{{ (logMeta[log.kind] || logMeta.info)[1] }}</span><span v-if="log.speakerName">{{ log.speakerName }}<template v-if="log.speakerId"> · {{ log.speakerId.slice(0, 8) }}</template></span><span>{{ log.time }}</span></div><div class="log-text">{{ log.text }}</div></div>
           </div>
@@ -529,8 +620,9 @@ onBeforeUnmount(() => {
           <section class="card"><div class="card-head"><div><h2>语义理解与大模型</h2><p class="sub">选择意图解析方式并配置模型服务</p></div></div>
             <fieldset class="semantic-grid" :disabled="locked">
               <label class="wide">意图解析方式<select v-model="config.intentMode"><option value="hybrid">规则优先，大模型兜底</option><option value="rules">仅规则（快速、离线）</option><option value="llm">仅大模型</option><option value="off">关闭</option></select></label>
-              <label>模型地址<input v-model="config.llmUrl" spellcheck="false" placeholder="http://127.0.0.1:8080" @input="modelInput('url')" @change="modelChanged('url')"></label>
-              <label>模型名称<input v-model="config.llmModel" list="models" spellcheck="false" placeholder="选择或输入模型名称"><datalist id="models"><option v-for="model in models" :key="model" :value="model"></option></datalist></label>
+              <label>模型服务商<select v-model="selectedLLMProvider" @change="selectLLMProvider($event.target.value)"><option value="" disabled>请选择服务商</option><option v-for="provider in llmProviders" :key="provider.id" :value="provider.id">{{ provider.label }}</option><option value="custom">自定义服务</option></select></label>
+              <label v-if="selectedLLMProvider === 'custom'">模型服务地址<input v-model="config.llmUrl" type="url" spellcheck="false" placeholder="https://example.com/v1" @input="modelInput('url')" @change="modelChanged('url')"></label>
+              <label>模型名称<select v-if="models.length" v-model="modelSelection"><option v-for="model in models" :key="model" :value="model">{{ model }}</option><option value="__manual__">手动输入模型名称</option></select><input v-if="!models.length || modelSelection === '__manual__'" v-model="config.llmModel" autocomplete="off" name="llm-model" spellcheck="false" placeholder="选择或输入模型名称"></label>
               <label>API Key（在线服务）<input v-model="config.llmApiKey" type="password" autocomplete="off" placeholder="本地服务留空" @input="modelInput('key')" @change="modelChanged('key')"></label>
               <label>超时<span class="input-unit"><input v-model.number="config.llmTimeoutSec" type="number" min="1" max="120"><em>秒</em></span></label>
               <label>单次搜索返回数<input v-model.number="config.llmMaxTools" type="number" min="1" max="64"></label>
@@ -571,6 +663,25 @@ onBeforeUnmount(() => {
           </section>
         </div>
 
+        <div v-show="tab === 'skills'" id="panel-skills" class="side" role="tabpanel" aria-labelledby="tab-skills" tabindex="0">
+          <section class="card"><div class="card-head"><div><h2>Skills</h2><p class="sub">按需加载本地任务指引，避免把所有专业说明固定写入系统提示词</p></div><span class="badge">{{ skillsInfo?.skills?.length || 0 }} 个</span></div>
+            <label class="switch-row"><input v-model="config.skillsEnabled" :disabled="locked" type="checkbox">启用按需加载 Skills</label>
+            <fieldset class="semantic-grid" :disabled="locked">
+              <label class="wide">Skills 目录<input v-model="config.skillsDir" spellcheck="false" placeholder="skills"></label>
+              <label>单轮最多加载<input v-model.number="config.skillsMaxActive" type="number" min="1" max="3"></label>
+            </fieldset>
+            <p class="hint">每个 Skill 一个目录，目录内放 SKILL.md。frontmatter 需要 name 和 description；name 只能使用小写字母、数字和连字符，且不能与已加载的 Skill 重名。正文最多 8 KiB。只加载 Markdown 指引，不执行附带脚本。启用后需要使用大模型语义理解。</p>
+            <p class="hint">常驻上下文只包含名称和简短描述。任务匹配后，模型调用内部工具加载正文；正文只进入当前这一轮，不写入个人记忆，也不跨说话人共享。加载会增加一次模型调用，正文是否划算取决于任务。</p>
+            <p class="hint">Skill 只是指引，不能覆盖系统安全策略、工具检查、参数校验、声纹归属和用户确认流程。</p>
+            <div class="semantic-actions"><button class="ghost" :disabled="busyAction" @click="refreshSkills">重新扫描</button><span class="hint">读取已保存的目录；修改目录或启用状态请保存后重新开始监听。</span></div>
+            <p v-if="skillsError" class="hint">{{ skillsError }}</p>
+            <p v-if="skillsInfo && !skillsInfo.skills.length" class="hint">目录中没有可用 Skill。</p>
+            <div v-for="skill in skillsInfo?.skills || []" :key="skill.name" class="tool-item skill-item"><code>{{ skill.name }}</code><span class="skill-description">{{ skill.description }}</span><span class="skill-bytes">{{ skill.bytes }} 字节</span><button class="skill-detail-button" type="button" @click="showSkillDetails(skill)">详情</button></div>
+            <div v-for="item in skillsInfo?.errors || []" :key="item.path + item.error" class="tool-item"><code>{{ item.path }}</code><span>{{ item.error }}</span></div>
+            <p v-if="skillsInfo?.errors?.length" class="hint">无效 Skill 不会被静默加载；修正后点击「重新扫描」。监听中的后续请求会自动使用新清单。</p>
+          </section>
+        </div>
+
         <div v-show="tab === 'files'" id="panel-files" class="side" role="tabpanel" aria-labelledby="tab-files" tabindex="0">
           <section class="card"><div class="card-head"><div><h2>语音与文件</h2></div></div>
             <fieldset class="advanced-grid" :disabled="locked">
@@ -579,6 +690,15 @@ onBeforeUnmount(() => {
               <label>唤醒模型目录<input v-model="config.kwsDir" spellcheck="false"></label><label>识别模型目录<input v-model="config.asrDir" spellcheck="false"></label><label>语音合成模型目录<input v-model="config.ttsDir" spellcheck="false"></label><label>关键词文件<input v-model="config.keywordsFile" spellcheck="false"></label><label>提示音文件<input v-model="config.promptFile" spellcheck="false"></label>
             </fieldset>
             <p class="hint">在线语音会把播报文本发送到所配置的服务，可能产生费用。</p>
+            <label class="switch-row"><input v-model="config.ttsCacheEnabled" :disabled="locked" type="checkbox">缓存高频重复语音，减少重复合成</label>
+            <fieldset class="settings-grid" :disabled="locked || !config.ttsCacheEnabled">
+              <label>触发次数<input v-model.number="config.ttsCacheMinHits" type="number" min="1" max="20"></label>
+              <label>统计窗口<span class="input-unit"><input v-model.number="config.ttsCacheWindowMin" type="number" min="1" max="1440"><em>分钟</em></span></label>
+              <label>基础有效期<span class="input-unit"><input v-model.number="config.ttsCacheTTLHours" type="number" min="1" max="8760"><em>小时</em></span></label>
+              <label>每次命中延长<span class="input-unit"><input v-model.number="config.ttsCacheHitExtendHours" type="number" min="0" max="8760"><em>小时</em></span></label>
+              <label>最长有效期<span class="input-unit"><input v-model.number="config.ttsCacheMaxTTLHours" type="number" min="1" max="8760"><em>小时</em></span></label>
+            </fieldset>
+            <p class="hint">仅当同一文本和音色在统计窗口内成功合成达到触发次数后才缓存；每次命中延长有效期，到期自动删除。缓存只保存在本机，关闭后不再新增。</p>
             <div class="raw-keywords"><div class="raw-head"><span>直接编辑关键词文件</span><button class="secondary small" :disabled="locked || busyAction" @click="saveRawKeyword">保存关键词</button></div><textarea v-model="keywordRaw" :disabled="locked" rows="2" spellcheck="false" @input="rawDirty = true"></textarea><p class="hint">每行末尾保留 @唤醒词。</p></div>
           </section>
         </div>
@@ -619,9 +739,30 @@ onBeforeUnmount(() => {
             <p class="hint">前台“清空记录”只清空显示；这里的清除不影响外部备份和已发送给服务商的数据。</p>
           </section>
         </div>
+        <div v-show="tab === 'logs'" id="panel-logs" class="side" role="tabpanel" aria-labelledby="tab-logs" tabindex="0">
+          <section class="card">
+            <div class="card-head"><div><h2>运行日志</h2><p class="sub">运行状态和故障详情，仅保留本次运行的最近 200 条。</p></div><button class="ghost" @click="action('/api/logs/clear', '运行日志已清空')">清空日志</button></div>
+            <div class="logs" style="max-height: 32rem">
+              <p v-if="!logs.length" class="hint">暂无运行日志。</p>
+              <div v-for="log in logs" :key="log.id" class="log-item" :class="log.kind">
+                <div class="log-icon">{{ (logMeta[log.kind] || logMeta.info)[0] }}</div>
+                <div class="log-body"><div class="log-meta"><span class="log-kind">{{ (logMeta[log.kind] || logMeta.info)[1] }}</span><span>{{ log.time }}</span></div><div class="log-text">{{ log.text }}</div></div>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
     </main>
     <footer><span>本地优先 · sherpa-onnx + PortAudio + MCP</span><button class="text-btn" :disabled="state?.status === 'stopping'" @click="async () => { if (confirm('确定要退出小派吗？正在监听也会停止。')) { if (await action('/api/quit', '已退出')) closed = true; } }">退出应用</button></footer>
   </div>
+  <dialog ref="skillDialog" class="skill-dialog" @close="clearSelectedSkill">
+    <template v-if="selectedSkill">
+      <div class="skill-dialog-head">
+        <h2>{{ selectedSkill.name }}</h2>
+        <button class="ghost" type="button" autofocus @click="closeSkillDetails">关闭</button>
+      </div>
+      <p class="skill-dialog-description">{{ selectedSkill.description }}</p>
+    </template>
+  </dialog>
   <div :class="['toast', { show: toast, error: toastError }]">{{ toast }}</div>
 </template>

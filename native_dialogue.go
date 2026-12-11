@@ -146,7 +146,20 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 		a.requestSpokenReply(ctx, msg)
 		return
 	}
-	messages := []nativeMessage{{Role: "system", Content: nativePrompt(memory, cfg.MemoryEnabled, false) + speakerPrompt(ctx)}}
+	skills := skillsCatalog{}
+	skillsEnabled := cfg.SkillsEnabled && cfg.IntentUsesLLM()
+	skillsPrompt := ""
+	skillTool := ToolInfo{}
+	hasSkillTool := false
+	if skillsEnabled {
+		skills = a.skillsSnapshot()
+		skillsPrompt = skills.prompt(skillMaxActive(cfg))
+		skillTool, hasSkillTool = skills.toolInfo()
+	}
+	systemPrompt := func(afterTool bool) string {
+		return nativePrompt(memory, cfg.MemoryEnabled, afterTool) + speakerPrompt(ctx) + skillsPrompt
+	}
+	messages := []nativeMessage{{Role: "system", Content: systemPrompt(false)}}
 	if cfg.MemoryEnabled {
 		for _, turn := range memory.Recent {
 			messages = append(messages, nativeMessage{Role: "user", Content: turn.User}, nativeMessage{Role: "assistant", Content: turn.Assistant})
@@ -232,7 +245,7 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 				return
 			}
 			messages = append(messages, nativeMessage{Role: "tool", ToolCallID: call.ID, Content: out})
-			messages[0].Content = nativePrompt(memory, cfg.MemoryEnabled, true) + speakerPrompt(ctx)
+			messages[0].Content = systemPrompt(true)
 		}
 	}
 
@@ -260,7 +273,7 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 				return
 			}
 			messages = append(messages, nativeMessage{Role: "tool", ToolCallID: pending.call.ID, Content: out})
-			messages[0].Content = nativePrompt(memory, cfg.MemoryEnabled, true) + speakerPrompt(ctx)
+			messages[0].Content = systemPrompt(true)
 		case -1:
 			msg := "已取消工具调用。"
 			if err := a.persistNativeTurn(ctx, client, cfg, memory, text, msg, nil, nil); err != nil {
@@ -281,6 +294,7 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 	}
 
 	clarify := false
+	loadedSkills := make(map[string]bool, skillMaxActive(cfg))
 	for step := 0; step < dialogueStepLimit(cfg); step++ {
 		a.mu.Lock()
 		a.intent.Phase = "thinking"
@@ -289,7 +303,11 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 		}
 		a.mu.Unlock()
 		a.broadcast()
-		response, err := client.nativeChat(ctx, messages, discovery.tools())
+		tools := discovery.tools()
+		if hasSkillTool {
+			tools = append(tools, skillTool)
+		}
+		response, err := client.nativeChat(ctx, messages, tools)
 		if err != nil {
 			a.finishIntentFor(ctx, "", "", "", err)
 			return
@@ -333,6 +351,15 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 			}
 			clarify = true
 			messages = append(messages, response, nativeMessage{Role: "tool", ToolCallID: call.ID, Content: "请输出需要用户回答的简短问题。"})
+			continue
+		}
+		if hasSkillTool && call.toolName() == loadSkillToolName {
+			result, loaded := loadSkillForTurn(skills, call, skillMaxActive(cfg), loadedSkills)
+			messages = append(messages, response, nativeMessage{Role: "tool", ToolCallID: call.ID, Content: result})
+			if loaded != nil {
+				messages = append(messages, nativeMessage{Role: "system", Content: skillInstruction(*loaded)})
+				a.logFor(ctx, "intent", fmt.Sprintf("加载 Skill「%s」：正文 %d 字节（约 %d tokens，按字节保守估算），本轮已加载 %d/%d，额外 1 次模型调用", loaded.Name, loaded.Bytes, (loaded.Bytes+1)/2, len(loadedSkills), skillMaxActive(cfg)))
+			}
 			continue
 		}
 		if isToolDiscoveryName(call.toolName()) {
@@ -426,7 +453,7 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 			return
 		}
 		messages = append(messages, nativeMessage{Role: "tool", ToolCallID: call.ID, Content: out})
-		messages[0].Content = nativePrompt(memory, cfg.MemoryEnabled, true) + speakerPrompt(ctx)
+		messages[0].Content = systemPrompt(true)
 	}
 	a.finishIntentFor(ctx, "", "", "", dialogueLimitError(ctx, cfg))
 }

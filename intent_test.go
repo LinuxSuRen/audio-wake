@@ -677,6 +677,7 @@ func TestLLMEndpoint(t *testing.T) {
 		"https://api.openai.com/v1":                       "https://api.openai.com/v1/chat/completions",
 		"https://api.openai.com/v1/chat/completions":      "https://api.openai.com/v1/chat/completions",
 		"https://example.com/openai/v1/chat/completions/": "https://example.com/openai/v1/chat/completions",
+		"https://open.bigmodel.cn/api/paas/v4":            "https://open.bigmodel.cn/api/paas/v4/chat/completions",
 	}
 	for in, want := range cases {
 		cfg := defaultConfig()
@@ -684,6 +685,29 @@ func TestLLMEndpoint(t *testing.T) {
 		if got := newLLMClient(cfg).endpoint(); got != want {
 			t.Errorf("%s: endpoint = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestLLMModelsPreserveProviderAPIVersion(t *testing.T) {
+	var requestPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"data":[{"id":"glm-4"}]}`)
+	}))
+	defer srv.Close()
+
+	cfg := defaultConfig()
+	cfg.LLMURL = srv.URL + "/api/paas/v4"
+	models, err := newLLMClient(cfg).models(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if requestPath != "/api/paas/v4/models" {
+		t.Fatalf("models endpoint path = %q, want %q", requestPath, "/api/paas/v4/models")
+	}
+	if len(models) != 1 || models[0] != "glm-4" {
+		t.Fatalf("models = %v, want [glm-4]", models)
 	}
 }
 
