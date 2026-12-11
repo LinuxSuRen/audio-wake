@@ -29,6 +29,10 @@ const selectedSpeaker = ref("legacy");
 const profileNames = reactive({});
 const history = ref([]);
 const historyMore = ref(false);
+const skillsInfo = ref(null);
+const skillsError = ref("");
+const selectedSkill = ref(null);
+const skillDialog = ref(null);
 const logsElement = ref(null);
 const wakeDirty = ref(false);
 const rawDirty = ref(false);
@@ -47,6 +51,7 @@ const tabs = [
   { id: "wake", label: "唤醒与识别" },
   { id: "semantic", label: "语义与模型" },
   { id: "mcp", label: "MCP 工具" },
+  { id: "skills", label: "Skills" },
   { id: "files", label: "语音与文件" },
   { id: "speakers", label: "声纹与身份" },
   { id: "memory", label: "个人记忆" },
@@ -179,6 +184,33 @@ async function loadRecommendations() {
   }
 }
 
+async function loadSkills() {
+  try {
+    skillsInfo.value = await api("/api/skills");
+    skillsError.value = "";
+  } catch (err) {
+    skillsError.value = err.message;
+  }
+}
+
+async function refreshSkills() {
+  const data = await action("/api/skills/refresh", (result) => result.message);
+  if (data) skillsInfo.value = data;
+}
+
+function showSkillDetails(skill) {
+  selectedSkill.value = skill;
+  nextTick(() => skillDialog.value?.showModal());
+}
+
+function closeSkillDetails() {
+  skillDialog.value?.close();
+}
+
+function clearSelectedSkill() {
+  selectedSkill.value = null;
+}
+
 function recommendationAdded(item) {
   return servers.value.some((server) => (server.args || []).includes(item.package));
 }
@@ -235,6 +267,7 @@ async function save() {
       rulesDirty.value = false;
       serversDirty.value = false;
       fillConfig(data.config);
+      if (tab.value === "skills") loadSkills();
     }
   } catch (err) {
     notify(err.message, true);
@@ -364,6 +397,7 @@ function selectTab(id) {
   tab.value = id;
   if (id === "speakers" || id === "memory") loadSpeakers();
   if (id === "mcp") loadRecommendations();
+  if (id === "skills") loadSkills();
   if (id === "memory") loadMemory();
 }
 
@@ -571,6 +605,25 @@ onBeforeUnmount(() => {
           </section>
         </div>
 
+        <div v-show="tab === 'skills'" id="panel-skills" class="side" role="tabpanel" aria-labelledby="tab-skills" tabindex="0">
+          <section class="card"><div class="card-head"><div><h2>Skills</h2><p class="sub">按需加载本地任务指引，避免把所有专业说明固定写入系统提示词</p></div><span class="badge">{{ skillsInfo?.skills?.length || 0 }} 个</span></div>
+            <label class="switch-row"><input v-model="config.skillsEnabled" :disabled="locked" type="checkbox">启用按需加载 Skills</label>
+            <fieldset class="semantic-grid" :disabled="locked">
+              <label class="wide">Skills 目录<input v-model="config.skillsDir" spellcheck="false" placeholder="skills"></label>
+              <label>单轮最多加载<input v-model.number="config.skillsMaxActive" type="number" min="1" max="3"></label>
+            </fieldset>
+            <p class="hint">每个 Skill 一个目录，目录内放 SKILL.md。frontmatter 需要 name 和 description；name 只能使用小写字母、数字和连字符，且不能与已加载的 Skill 重名。正文最多 8 KiB。只加载 Markdown 指引，不执行附带脚本。启用后需要使用大模型语义理解。</p>
+            <p class="hint">常驻上下文只包含名称和简短描述。任务匹配后，模型调用内部工具加载正文；正文只进入当前这一轮，不写入个人记忆，也不跨说话人共享。加载会增加一次模型调用，正文是否划算取决于任务。</p>
+            <p class="hint">Skill 只是指引，不能覆盖系统安全策略、工具检查、参数校验、声纹归属和用户确认流程。</p>
+            <div class="semantic-actions"><button class="ghost" :disabled="busyAction" @click="refreshSkills">重新扫描</button><span class="hint">读取已保存的目录；修改目录或启用状态请保存后重新开始监听。</span></div>
+            <p v-if="skillsError" class="hint">{{ skillsError }}</p>
+            <p v-if="skillsInfo && !skillsInfo.skills.length" class="hint">目录中没有可用 Skill。</p>
+            <div v-for="skill in skillsInfo?.skills || []" :key="skill.name" class="tool-item skill-item"><code>{{ skill.name }}</code><span class="skill-description">{{ skill.description }}</span><span class="skill-bytes">{{ skill.bytes }} 字节</span><button class="skill-detail-button" type="button" @click="showSkillDetails(skill)">详情</button></div>
+            <div v-for="item in skillsInfo?.errors || []" :key="item.path + item.error" class="tool-item"><code>{{ item.path }}</code><span>{{ item.error }}</span></div>
+            <p v-if="skillsInfo?.errors?.length" class="hint">无效 Skill 不会被静默加载；修正后点击「重新扫描」。监听中的后续请求会自动使用新清单。</p>
+          </section>
+        </div>
+
         <div v-show="tab === 'files'" id="panel-files" class="side" role="tabpanel" aria-labelledby="tab-files" tabindex="0">
           <section class="card"><div class="card-head"><div><h2>语音与文件</h2></div></div>
             <fieldset class="advanced-grid" :disabled="locked">
@@ -623,5 +676,14 @@ onBeforeUnmount(() => {
     </main>
     <footer><span>本地优先 · sherpa-onnx + PortAudio + MCP</span><button class="text-btn" :disabled="state?.status === 'stopping'" @click="async () => { if (confirm('确定要退出小派吗？正在监听也会停止。')) { if (await action('/api/quit', '已退出')) closed = true; } }">退出应用</button></footer>
   </div>
+  <dialog ref="skillDialog" class="skill-dialog" @close="clearSelectedSkill">
+    <template v-if="selectedSkill">
+      <div class="skill-dialog-head">
+        <h2>{{ selectedSkill.name }}</h2>
+        <button class="ghost" type="button" autofocus @click="closeSkillDetails">关闭</button>
+      </div>
+      <p class="skill-dialog-description">{{ selectedSkill.description }}</p>
+    </template>
+  </dialog>
   <div :class="['toast', { show: toast, error: toastError }]">{{ toast }}</div>
 </template>

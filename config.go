@@ -116,6 +116,10 @@ type Config struct {
 	MCPAutoRun bool              `json:"mcpAutoRun"`
 	MCPServers []MCPServerConfig `json:"mcpServers"`
 
+	SkillsEnabled   bool   `json:"skillsEnabled"`
+	SkillsDir       string `json:"skillsDir"`
+	SkillsMaxActive int    `json:"skillsMaxActive"`
+
 	// LLMEnabled 只用于兼容旧版 settings.json，加载后会迁移到 IntentMode。
 	LLMEnabled *bool `json:"llmEnabled,omitempty"`
 }
@@ -210,6 +214,8 @@ func defaultConfig() Config {
 		SpeakerMinSpeechMS:    2000,
 		MCPAutoRun:            true,
 		MCPServers:            []MCPServerConfig{},
+		SkillsDir:             defaultSkillsDir,
+		SkillsMaxActive:       defaultSkillsMaxActive,
 	}
 }
 
@@ -270,6 +276,7 @@ func (c *Config) normalize() {
 	c.LLMModel = strings.TrimSpace(c.LLMModel)
 	c.LLMAPIKey = strings.TrimSpace(c.LLMAPIKey)
 	c.SpeakerModel = strings.TrimSpace(c.SpeakerModel)
+	c.SkillsDir = strings.TrimSpace(c.SkillsDir)
 
 	// 旧版只有 llmEnabled 开关：开启时迁移到「规则优先，大模型兜底」，
 	// 关闭或没有这个字段时保持关闭，避免新装用户无意中请求模型服务。
@@ -364,6 +371,12 @@ func (c *Config) normalize() {
 	if c.SpeakerMinSpeechMS == 0 {
 		c.SpeakerMinSpeechMS = 2000
 	}
+	if c.SkillsDir == "" {
+		c.SkillsDir = defaultSkillsDir
+	}
+	if c.SkillsMaxActive == 0 {
+		c.SkillsMaxActive = defaultSkillsMaxActive
+	}
 	for i := range c.MCPServers {
 		s := &c.MCPServers[i]
 		s.Name = strings.TrimSpace(s.Name)
@@ -436,6 +449,12 @@ func (c Config) validate() error {
 	case intentModeOff, intentModeRules, intentModeLLM, intentModeHybrid:
 	default:
 		return fmt.Errorf("意图解析方式无效: %q", c.IntentMode)
+	}
+	if c.SkillsMaxActive < 1 || c.SkillsMaxActive > 3 {
+		return fmt.Errorf("单轮最多加载的 Skill 数需在 1～3 之间")
+	}
+	if c.SkillsEnabled && !c.IntentUsesLLM() {
+		return fmt.Errorf("启用 Skills 需要选择使用大模型的意图解析方式")
 	}
 	for i, r := range c.IntentRules {
 		if r.Disabled {
