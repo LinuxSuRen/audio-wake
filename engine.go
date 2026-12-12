@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -104,11 +105,15 @@ func requireFile(path, desc string) error {
 	return nil
 }
 
-func newSpotter(c Config) (*sherpa.KeywordSpotter, *sherpa.OnlineStream, error) {
-	encoder := filepath.Join(c.KwsDir, "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
-	decoder := filepath.Join(c.KwsDir, "decoder-epoch-13-avg-2-chunk-16-left-64.onnx")
-	joiner := filepath.Join(c.KwsDir, "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
-	tokens := kwsTokensPath(c.KwsDir)
+func newSpotter(ctx context.Context, c Config, models *modelManager) (*sherpa.KeywordSpotter, *sherpa.OnlineStream, error) {
+	dir, err := models.prepare(ctx, kwsModelSpec, c.KwsDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	encoder := filepath.Join(dir, "encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
+	decoder := filepath.Join(dir, "decoder-epoch-13-avg-2-chunk-16-left-64.onnx")
+	joiner := filepath.Join(dir, "joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx")
+	tokens := kwsTokensPath(dir)
 	for _, f := range []struct{ path, desc string }{
 		{encoder, "唤醒模型 encoder"},
 		{decoder, "唤醒模型 decoder"},
@@ -148,9 +153,13 @@ func newSpotter(c Config) (*sherpa.KeywordSpotter, *sherpa.OnlineStream, error) 
 	return spotter, stream, nil
 }
 
-func newRecognizer(c Config) (*sherpa.OfflineRecognizer, error) {
-	model := filepath.Join(c.AsrDir, "model.int8.onnx")
-	tokens := filepath.Join(c.AsrDir, "tokens.txt")
+func newRecognizer(ctx context.Context, c Config, models *modelManager) (*sherpa.OfflineRecognizer, error) {
+	dir, err := models.prepare(ctx, asrModelSpec, c.AsrDir)
+	if err != nil {
+		return nil, err
+	}
+	model := filepath.Join(dir, "model.int8.onnx")
+	tokens := filepath.Join(dir, "tokens.txt")
 	for _, f := range []struct{ path, desc string }{
 		{model, "ASR 模型"},
 		{tokens, "ASR tokens.txt"},
@@ -285,20 +294,26 @@ func openMicrophone(ctx context.Context, retryDelay time.Duration, audio microph
 func runEngine(ctx context.Context, c Config, a *App) error {
 	a.setStatus("loading")
 	a.log("info", "正在加载唤醒模型和识别模型…")
+	models := newModelManager(c, func(kind, text string) {
+		a.log(kind, text)
+		log.Printf("%s", text)
+	})
+	models.cleanupStale()
+	a.log("info", "模型目录："+models.root)
 
 	prompt, err := loadPrompt(c.PromptFile)
 	if err != nil {
 		return fmt.Errorf("读取提示音失败: %w", err)
 	}
 
-	spotter, kwStream, err := newSpotter(c)
+	spotter, kwStream, err := newSpotter(ctx, c, models)
 	if err != nil {
 		return err
 	}
 	defer sherpa.DeleteKeywordSpotter(spotter)
 	defer sherpa.DeleteOnlineStream(kwStream)
 
-	rec, err := newRecognizer(c)
+	rec, err := newRecognizer(ctx, c, models)
 	if err != nil {
 		return err
 	}
@@ -306,13 +321,13 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 
 	var speakers *speakerRecognizer
 	if c.SpeakerEnabled {
-		speakers, err = newSpeakerRecognizer(a.cfgPath, speakerOptions{
+		speakers, err = newSpeakerRecognizer(ctx, a.cfgPath, speakerOptions{
 			Model: c.SpeakerModel, MatchThreshold: c.SpeakerMatchThreshold,
 			NewThreshold: c.SpeakerNewThreshold, Margin: c.SpeakerMargin,
 			MinSpeechMS: c.SpeakerMinSpeechMS,
-		})
+		}, models)
 		if err != nil {
-			return fmt.Errorf("加载声纹模型失败（请运行模型下载脚本或在设置中关闭声纹）: %w", err)
+			return fmt.Errorf("加载声纹模型失败（可在设置中关闭声纹）: %w", err)
 		}
 		defer speakers.Close()
 	}
@@ -356,7 +371,7 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 	a.mu.Lock()
 	voicePrompts := a.voicePrompts
 	a.mu.Unlock()
-	synth := newVoiceSynthesizer(c, a)
+	synth := newVoiceSynthesizer(c, a, models)
 	defer synth.close()
 
 	if err := playReadyPrompt(ctx, c.ReadyPrompt, func() error {

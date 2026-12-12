@@ -27,14 +27,17 @@
 - `audio-wake-linux-arm64.tar.gz`：64 位树莓派 OS / Debian。
 - `audio-wake-linux-amd64.tar.gz`：x86-64 Linux。
 
-解压后进入目录，下载语音模型，再运行程序：
+解压后进入目录，直接运行程序：
 
 ```bash
 tar xzf audio-wake-linux-arm64.tar.gz
 cd audio-wake-linux-arm64
-./scripts/download-models.sh
 ./audio-wake
 ```
+
+首次加载模型时，程序会静默下载缺失文件到 `~/.audio-wake/models`，并校验 SHA256。
+可用 `AUDIO_WAKE_HOME` 环境变量或设置页的「统一模型目录」修改位置。无网络环境可先运行
+`./scripts/download-models.sh` 预置模型。
 
 如同时下载了 `SHA256SUMS`，解压前可用 `sha256sum --ignore-missing -c SHA256SUMS` 校验压缩包。
 
@@ -42,7 +45,8 @@ cd audio-wake-linux-arm64
 不需要安装 Go、C 编译器或 `portaudio19-dev`。请保持程序旁的 `lib/` 目录完整。
 构建环境为 Debian 12（glibc 2.36）；目标系统需要兼容的 glibc 2.36 或更新版本，
 不支持 Alpine/musl 或 32 位树莓派 OS。音频驱动、设备访问权限及可选的音频系统插件仍由系统提供。
-模型不包含在压缩包内；下载模型需要 Bash、curl 和支持 bzip2 的 tar。
+模型不包含在压缩包内；程序使用内置下载器，不依赖 `curl` 或 `tar`。预置脚本仍需要
+Bash、curl 和支持 bzip2 的 tar。
 无桌面环境时使用 `./audio-wake -no-open`，无需打开浏览器即可监听和进行语音对话。
 需要查看信息或调整设置时，再访问终端打印的 UI 地址。
 
@@ -51,14 +55,15 @@ cd audio-wake-linux-arm64
 ```bash
 git clone https://github.com/LinuxSuRen/audio-wake.git
 cd audio-wake
-./scripts/download-models.sh
 npm ci --prefix frontend
 npm run build --prefix frontend
 go run .
 ```
 
-`download-models.sh` 会从 sherpa-onnx 官方 release 下载唤醒、识别、中文语音合成和声纹模型，
-放到 `models/`；已经存在时会跳过。模型文件较大，不随仓库提交。
+首次开始监听时会自动下载并校验缺失模型，保存到 `~/.audio-wake/models`。也可以先运行
+`./scripts/download-models.sh` 预置到同一目录；脚本适合无网络或批量部署环境，
+可用 `MODELS_DIR` 覆盖目标目录。
+模型文件较大，不随仓库提交。
 从源码构建需要 Node.js 22 和 npm；修改前端后重新执行 `npm run build --prefix frontend`。
 前端资源嵌入二进制，运行发布包不需要 Node.js 或联网加载 UI。
 
@@ -146,8 +151,8 @@ bash scripts/package-linux.sh
 前台对话记录只包含识别到的语音和待播报的回复；运行状态、工具调用详情和错误在设置的「运行日志」查看。
 两者分开存放在内存中，各保留最近 200 条，重启后清空，清除其中一项不会影响另一项。
 启用个人记忆时，单独保存的历史对话不受前台清空操作影响。
-声纹默认开启，首次使用或从旧版本升级需要重新执行模型下载脚本；
-模型缺失时会明确报错，不会偷偷使用共享上下文。也可在「声纹与身份」关闭并保存后重新监听。
+声纹默认开启，首次使用时模型会在加载前自动下载；下载或校验失败时会明确报错，
+不会偷偷使用共享上下文。也可在「声纹与身份」关闭并保存后重新监听。
 
 ### 唤醒词
 
@@ -567,14 +572,35 @@ MCP 服务器格式：
 
 ### 模型与文件
 
-在「语音与文件」可以修改路径：
+模型默认保存到用户目录下的统一目录：
 
 ```text
-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20   # 唤醒模型
-models/paraformer-zh-small                            # 识别模型
-keywords.txt                                          # 关键词文件
-assets/received.s16                                   # 提示音（16k 单声道 s16le）
+~/.audio-wake/models/
+├── sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20/   # 唤醒模型
+├── paraformer-zh-small/                             # 识别模型
+├── vits-melo-tts-zh_en/                             # 离线语音合成
+└── 3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx # 声纹模型
 ```
+
+在「语音与文件」可以修改「统一模型目录」，也可以单独覆盖各模型路径。
+留空表示使用统一目录；自定义路径只检查必需文件是否存在，**不会自动下载**，缺失时直接报错。
+统一目录中的模型会校验 SHA256，文件损坏会自动重新下载；自定义路径不会因为哈希不同而覆盖用户模型。
+
+加载前会检查可用内存和磁盘：唤醒、ASR 是必需模型，资源不足会启动失败；
+声纹模型不足会在启用时失败并提示关闭；离线 TTS 不足时 `auto` 模式回退到在线/eSpeak，
+显式 `sherpa` 也会尝试 eSpeak 备用，最终失败才报错。资源不足时不会下载对应模型。模型缺失时静默下载，不弹确认框；
+日志会显示进度，点「停止监听」可以取消。Linux 读取 MemAvailable 和 cgroup 限制，macOS 用 vm_stat
+估算；探测不到可用内存时不拦截，只保留下载和加载错误。
+
+其它文件：
+
+```text
+keywords.txt             # 关键词文件
+assets/received.s16      # 提示音（16k 单声道 s16le）
+```
+
+Windows 用户目录为 `%USERPROFILE%\.audio-wake\models`；设置页和 `AUDIO_WAKE_HOME`
+可以改到其他磁盘。
 
 ## 目录结构
 
@@ -589,10 +615,12 @@ llm.go、native_llm.go      OpenAI 兼容模型通信与原生工具调用
 memory.go、memory_store.go XML 校验与本地记忆/历史存储
 mcp.go                     MCP 客户端、工具发现与调用
 skills.go                  Skills 清单扫描、frontmatter 校验、按需加载与上下文注入
+models.go                  模型清单、统一目录、静默下载、校验与安全解压
+resources_*.go             平台内存/磁盘资源探测
 intent.go                  语义理解 worker、规则/模型调度、工具调用状态
 frontend/、ui/             Vue 前端源码与内嵌资源
-scripts/download-models.sh 下载官方唤醒和识别模型
-models/                    唤醒模型和识别模型（不提交到 Git）
+scripts/download-models.sh 离线预置官方模型
+models/                    旧版本地模型目录（兼容保留，不提交到 Git）
 assets/                    提示音
 keywords.txt               当前关键词
 settings.example.json      示例设置
@@ -618,7 +646,7 @@ go build -o audio-wake .
 `tokens.txt`；唤醒模型目录中需要 encoder/decoder/joiner 和 `tokens.txt`。
 `sherpa-onnx-go-linux` 已包含 aarch64 的预编译库，可以直接在 64 位树莓派上构建。
 
-模型也可以手动下载：
+模型也可以手动下载。程序源码内置了官方 release 地址和必需文件的 SHA256：
 
 ```text
 唤醒模型（中文 + 英文）：
@@ -628,8 +656,8 @@ https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-k
 https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-paraformer-zh-small-2024-03-09.tar.bz2
 ```
 
-解压后分别放到 `models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20` 和
-`models/paraformer-zh-small`。
+解压后分别放到 `~/.audio-wake/models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20` 和
+`~/.audio-wake/models/paraformer-zh-small`；也可以设置对应的覆盖路径。
 
 语义理解是可选功能：需要另行运行 `llama-server`；使用 npx 类 MCP 服务器时还需要
 Node.js。主程序本身不嵌入 llama.cpp，这样树莓派上不用编译大型 C++ 项目，也方便

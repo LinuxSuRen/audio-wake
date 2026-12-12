@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"math"
 	"os"
 	"os/exec"
@@ -339,7 +340,7 @@ func TestSpeakerRealModelSmoke(t *testing.T) {
 	}
 	store := newTestSpeakerStore(t)
 	configPath := filepath.Join(filepath.Dir(filepath.Dir(store.path)), "settings.json")
-	r, err := newSpeakerRecognizer(configPath, speakerOptions{Model: model})
+	r, err := newSpeakerRecognizer(context.Background(), configPath, speakerOptions{Model: model}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

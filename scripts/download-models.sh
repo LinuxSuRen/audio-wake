@@ -3,8 +3,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# 与程序保持一致：AUDIO_WAKE_HOME 优先，否则使用用户目录下的统一模型目录。
+if [ -n "${MODELS_DIR:-}" ]; then
+  :
+elif [ -n "${AUDIO_WAKE_HOME:-}" ]; then
+  MODELS_DIR="${AUDIO_WAKE_HOME%/}/models"
+else
+  MODELS_DIR="${HOME%/}/.audio-wake/models"
+fi
+
 KWS_NAME="sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
 ASR_NAME="sherpa-onnx-paraformer-zh-small-2024-03-09"
+ASR_DIR="paraformer-zh-small"
 TTS_NAME="vits-melo-tts-zh_en"
 KWS_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${KWS_NAME}.tar.bz2"
 ASR_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/${ASR_NAME}.tar.bz2"
@@ -19,7 +29,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p models
+mkdir -p "$MODELS_DIR"
+echo "模型目录：$MODELS_DIR"
 
 fetch() {
   local url="$1"
@@ -28,32 +39,53 @@ fetch() {
   echo "下载 $name ..."
   curl -fL --retry 3 "$url" -o "$TMP_DIR/$name.tar.bz2"
   tar xjf "$TMP_DIR/$name.tar.bz2" -C "$TMP_DIR"
-  rm -rf "models/$name"
-  mv "$TMP_DIR/$name" "models/$name"
 }
 
-if [ ! -f "models/${KWS_NAME}/tokens.txt" ]; then
-  fetch "$KWS_URL" "${KWS_NAME}"
+kws_complete() {
+  local dir="$MODELS_DIR/$KWS_NAME"
+  for file in \
+    encoder-epoch-13-avg-2-chunk-16-left-64.int8.onnx \
+    decoder-epoch-13-avg-2-chunk-16-left-64.onnx \
+    joiner-epoch-13-avg-2-chunk-16-left-64.int8.onnx \
+    tokens.txt; do
+    [ -f "$dir/$file" ] || return 1
+  done
+}
+
+asr_complete() {
+  local dir="$MODELS_DIR/$ASR_DIR"
+  [ -f "$dir/model.int8.onnx" ] && [ -f "$dir/tokens.txt" ]
+}
+
+tts_complete() {
+  local dir="$MODELS_DIR/$TTS_NAME"
+  for file in model.onnx tokens.txt lexicon.txt date.fst number.fst; do
+    [ -f "$dir/$file" ] || return 1
+  done
+}
+
+if kws_complete; then
+  echo "已存在完整的唤醒模型，跳过"
 else
-  echo "已存在 models/${KWS_NAME}，跳过"
+  fetch "$KWS_URL" "$KWS_NAME"
+  rm -rf "$MODELS_DIR/$KWS_NAME"
+  mv "$TMP_DIR/$KWS_NAME" "$MODELS_DIR/$KWS_NAME"
 fi
 
-if [ ! -f "models/paraformer-zh-small/tokens.txt" ]; then
-  fetch "$ASR_URL" "${ASR_NAME}"
-  rm -rf "models/paraformer-zh-small"
-  mv "models/${ASR_NAME}" "models/paraformer-zh-small"
+if asr_complete; then
+  echo "已存在完整的识别模型，跳过"
 else
-  echo "已存在 models/paraformer-zh-small，跳过"
+  fetch "$ASR_URL" "$ASR_NAME"
+  rm -rf "$MODELS_DIR/$ASR_DIR"
+  mv "$TMP_DIR/$ASR_NAME" "$MODELS_DIR/$ASR_DIR"
 fi
 
-if [ ! -f "models/${TTS_NAME}/model.onnx" ]; then
-  if [ -e "models/${TTS_NAME}" ]; then
-    echo "models/${TTS_NAME} 已存在但模型不完整，请检查后重新下载" >&2
-    exit 1
-  fi
+if tts_complete; then
+  echo "已存在完整的语音合成模型，跳过"
+else
   fetch "$TTS_URL" "$TTS_NAME"
-else
-  echo "已存在 models/${TTS_NAME}，跳过"
+  rm -rf "$MODELS_DIR/$TTS_NAME"
+  mv "$TMP_DIR/$TTS_NAME" "$MODELS_DIR/$TTS_NAME"
 fi
 
 speaker_checksum() {
@@ -67,23 +99,24 @@ speaker_checksum() {
   fi
 }
 
-if [ ! -f "models/$SPEAKER_NAME" ]; then
+if [ ! -f "$MODELS_DIR/$SPEAKER_NAME" ]; then
   echo "下载声纹模型 $SPEAKER_NAME ..."
   curl -fL --retry 3 "$SPEAKER_URL" -o "$TMP_DIR/$SPEAKER_NAME"
   if [ "$(speaker_checksum "$TMP_DIR/$SPEAKER_NAME")" != "$SPEAKER_SHA256" ]; then
     echo "声纹模型 SHA256 校验失败" >&2
     exit 1
   fi
-  mv "$TMP_DIR/$SPEAKER_NAME" "models/$SPEAKER_NAME"
-elif [ "$(speaker_checksum "models/$SPEAKER_NAME")" != "$SPEAKER_SHA256" ]; then
-  echo "已有声纹模型校验失败，请检查 models/$SPEAKER_NAME 后重新下载" >&2
+  mv "$TMP_DIR/$SPEAKER_NAME" "$MODELS_DIR/$SPEAKER_NAME"
+elif [ "$(speaker_checksum "$MODELS_DIR/$SPEAKER_NAME")" != "$SPEAKER_SHA256" ]; then
+  echo "已有声纹模型校验失败，请检查 $MODELS_DIR/$SPEAKER_NAME 后重新下载" >&2
   exit 1
 else
-  echo "已存在且校验通过 models/$SPEAKER_NAME，跳过"
+  echo "已存在且校验通过声纹模型，跳过"
 fi
 
+echo "模型已准备好，保存在 $MODELS_DIR"
 if [ -x ./audio-wake ]; then
-  echo "模型已准备好，可以运行：./audio-wake"
+  echo "可以运行：./audio-wake"
 else
-  echo "模型已准备好，可以运行：go run ."
+  echo "可以运行：go run ."
 fi
