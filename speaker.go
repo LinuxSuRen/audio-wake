@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -90,8 +91,8 @@ var (
 	}
 )
 
-func newSpeakerRecognizer(configPath string, opts speakerOptions) (*speakerRecognizer, error) {
-	if strings.TrimSpace(opts.Model) == "" {
+func newSpeakerRecognizer(ctx context.Context, configPath string, opts speakerOptions, models *modelManager) (*speakerRecognizer, error) {
+	if models == nil && strings.TrimSpace(opts.Model) == "" {
 		return nil, errors.New("speaker embedding model path is empty")
 	}
 	if opts.MatchThreshold == 0 {
@@ -115,17 +116,25 @@ func newSpeakerRecognizer(configPath string, opts speakerOptions) (*speakerRecog
 		return nil, errors.New("invalid speaker recognition thresholds or minimum speech duration")
 	}
 
-	fingerprint, err := speakerModelFingerprint(opts.Model)
+	modelPath := strings.TrimSpace(opts.Model)
+	if models != nil {
+		var err error
+		modelPath, err = models.prepare(ctx, speakerModelSpec, modelPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	fingerprint, err := speakerModelFingerprint(modelPath)
 	if err != nil {
 		return nil, fmt.Errorf("fingerprint speaker model: %w", err)
 	}
 	extractor := sherpa.NewSpeakerEmbeddingExtractor(&sherpa.SpeakerEmbeddingExtractorConfig{
-		Model:      opts.Model,
+		Model:      modelPath,
 		NumThreads: 1,
 		Provider:   "cpu",
 	})
 	if extractor == nil {
-		return nil, fmt.Errorf("Sherpa ONNX could not load speaker embedding model %q", opts.Model)
+		return nil, fmt.Errorf("Sherpa ONNX could not load speaker embedding model %q", modelPath)
 	}
 	dimension := extractor.Dim()
 	if dimension <= 0 {

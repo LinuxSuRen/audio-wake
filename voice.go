@@ -138,6 +138,7 @@ func (a *App) speakGreeting(ctx context.Context, cfg Config, ready bool, synth *
 
 type voiceSynthesizer struct {
 	dir            string
+	models         *modelManager
 	engine         string
 	onlineURL      string
 	onlineModel    string
@@ -156,17 +157,22 @@ type voiceSynthesizer struct {
 	playback func(context.Context, synthesizedAudio) error
 }
 
-func newVoiceSynthesizer(c Config, a *App) *voiceSynthesizer {
+func newVoiceSynthesizer(c Config, a *App, models *modelManager) *voiceSynthesizer {
 	v := &voiceSynthesizer{
-		dir: c.TTSDir, engine: c.TTSEngine, onlineURL: c.TTSOnlineURL,
+		dir: c.TTSDir, models: models, engine: c.TTSEngine, onlineURL: c.TTSOnlineURL,
 		onlineModel: c.TTSOnlineModel, onlineVoice: c.TTSOnlineVoice,
 		onlineAPIKey: c.TTSOnlineAPIKey, log: a.log,
 	}
 	if v.onlineURL != "" {
 		v.onlineID = onlineSpeechIdentity(v.onlineURL, v.onlineModel, v.onlineVoice)
 	}
-	if v.dir != "" {
-		v.offlineID = offlineSpeechIdentity(v.dir)
+	// 离线缓存标识使用解析后的模型目录；自定义路径和统一目录都稳定。
+	offlineDir := c.TTSDir
+	if offlineDir == "" {
+		offlineDir = filepath.Join(c.modelsRoot(), ttsModelSpec.DirName)
+	}
+	if offlineDir != "" {
+		v.offlineID = offlineSpeechIdentity(offlineDir)
 	}
 	if c.TTSCacheEnabled && a.cfgPath != "" {
 		v.cache = newTTSCache(filepath.Join(filepath.Dir(a.cfgPath), ttsCacheDirName),
@@ -349,11 +355,19 @@ func speakWithEspeak(ctx context.Context, text string) error {
 
 func (v *voiceSynthesizer) generate(ctx context.Context, text string) (*sherpa.GeneratedAudio, error) {
 	if v.tts == nil {
-		model := filepath.Join(v.dir, "model.onnx")
-		tokens := filepath.Join(v.dir, "tokens.txt")
-		lexicon := filepath.Join(v.dir, "lexicon.txt")
-		date := filepath.Join(v.dir, "date.fst")
-		number := filepath.Join(v.dir, "number.fst")
+		dir := v.dir
+		if v.models != nil {
+			var err error
+			dir, err = v.models.prepare(ctx, ttsModelSpec, v.dir)
+			if err != nil {
+				return nil, err
+			}
+		}
+		model := filepath.Join(dir, "model.onnx")
+		tokens := filepath.Join(dir, "tokens.txt")
+		lexicon := filepath.Join(dir, "lexicon.txt")
+		date := filepath.Join(dir, "date.fst")
+		number := filepath.Join(dir, "number.fst")
 		for _, item := range []struct{ path, description string }{
 			{model, "语音合成模型"}, {tokens, "语音合成词表"},
 			{lexicon, "语音合成词典"}, {date, "日期规则"}, {number, "数字规则"},
@@ -374,7 +388,7 @@ func (v *voiceSynthesizer) generate(ctx context.Context, text string) (*sherpa.G
 		}
 		v.tts = sherpa.NewOfflineTts(&cfg)
 		if v.tts == nil {
-			return nil, fmt.Errorf("无法加载语音合成模型: %s", v.dir)
+			return nil, fmt.Errorf("无法加载语音合成模型: %s", dir)
 		}
 	}
 	audio := v.tts.GenerateWithProgressCallback(text, 0, 1, func(_ []float32, _ float32) bool {

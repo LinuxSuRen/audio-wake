@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	defaultKwsDir           = "models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
-	defaultAsrDir           = "models/paraformer-zh-small"
-	defaultTTSDir           = "models/vits-melo-tts-zh_en"
+	defaultModelMirror      = "https://files.m.daocloud.io/"
+	legacyKwsDir            = "models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+	legacyAsrDir            = "models/paraformer-zh-small"
+	legacyTTSDir            = "models/vits-melo-tts-zh_en"
 	defaultKeywordsFile     = "keywords.txt"
 	defaultPromptFile       = "assets/received.s16"
 	defaultWakeWord         = "小派"
@@ -30,7 +31,7 @@ const (
 	defaultLLMModel     = "qwen2.5-0.5b"
 	defaultLLMTimeoutMS = 30000
 	defaultLLMMaxTools  = 12
-	defaultSpeakerModel = "models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
+	legacySpeakerModel  = "models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx"
 
 	defaultTTSCacheMinHits        = 2
 	defaultTTSCacheWindowMin      = 30
@@ -83,6 +84,8 @@ type IntentRule struct {
 
 // Config 是界面可编辑、并持久化到 settings.json 的全部设置。
 type Config struct {
+	ModelsDir              string  `json:"modelsDir"`
+	ModelMirror            string  `json:"modelMirror"`
 	KwsDir                 string  `json:"kwsDir"`
 	KeywordsFile           string  `json:"keywordsFile"`
 	AsrDir                 string  `json:"asrDir"`
@@ -197,10 +200,11 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 
 func defaultConfig() Config {
 	return Config{
-		KwsDir:                 defaultKwsDir,
+		ModelMirror:            defaultModelMirror,
+		KwsDir:                 "",
 		KeywordsFile:           defaultKeywordsFile,
-		AsrDir:                 defaultAsrDir,
-		TTSDir:                 defaultTTSDir,
+		AsrDir:                 "",
+		TTSDir:                 "",
 		TTSEngine:              ttsEngineSherpa,
 		TTSCacheEnabled:        true,
 		TTSCacheMinHits:        defaultTTSCacheMinHits,
@@ -225,7 +229,7 @@ func defaultConfig() Config {
 		LLMMaxSteps:            60,
 		LLMContextTokens:       8192,
 		SpeakerEnabled:         true,
-		SpeakerModel:           defaultSpeakerModel,
+		SpeakerModel:           "",
 		SpeakerMatchThreshold:  0.70,
 		SpeakerNewThreshold:    0.40,
 		SpeakerMargin:          0.10,
@@ -249,6 +253,7 @@ func loadConfig(path string) (Config, error) {
 	if err := json.Unmarshal(raw, &c); err != nil {
 		return c, fmt.Errorf("解析 %s 失败: %w", path, err)
 	}
+	c.migrateLegacyModelPaths()
 	c.normalize()
 	return c, nil
 }
@@ -275,6 +280,8 @@ func saveConfig(path string, c Config) error {
 }
 
 func (c *Config) normalize() {
+	c.ModelsDir = strings.TrimSpace(c.ModelsDir)
+	c.ModelMirror = strings.TrimSpace(c.ModelMirror)
 	c.KwsDir = strings.TrimSpace(c.KwsDir)
 	c.KeywordsFile = strings.TrimSpace(c.KeywordsFile)
 	c.AsrDir = strings.TrimSpace(c.AsrDir)
@@ -323,17 +330,8 @@ func (c *Config) normalize() {
 		}
 	}
 
-	if c.KwsDir == "" {
-		c.KwsDir = defaultKwsDir
-	}
 	if c.KeywordsFile == "" {
 		c.KeywordsFile = defaultKeywordsFile
-	}
-	if c.AsrDir == "" {
-		c.AsrDir = defaultAsrDir
-	}
-	if c.TTSDir == "" {
-		c.TTSDir = defaultTTSDir
 	}
 	if c.TTSCacheMinHits <= 0 {
 		c.TTSCacheMinHits = defaultTTSCacheMinHits
@@ -391,9 +389,6 @@ func (c *Config) normalize() {
 	}
 	if c.LLMContextTokens == 0 {
 		c.LLMContextTokens = 8192
-	}
-	if c.SpeakerModel == "" {
-		c.SpeakerModel = defaultSpeakerModel
 	}
 	if c.SpeakerMatchThreshold == 0 {
 		c.SpeakerMatchThreshold = 0.70
@@ -495,6 +490,15 @@ func (c Config) validate() error {
 	}
 	if c.LLMMaxTools < 1 || c.LLMMaxTools > 64 {
 		return fmt.Errorf("最多工具数需在 1～64 之间")
+	}
+	if c.ModelMirror != "" {
+		if err := validateHTTPURL(c.ModelMirror); err != nil {
+			return fmt.Errorf("模型下载代理无效: %w", err)
+		}
+		u, _ := url.Parse(c.ModelMirror)
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("模型下载代理不能包含用户信息、查询参数或片段")
+		}
 	}
 	switch c.IntentMode {
 	case intentModeOff, intentModeRules, intentModeLLM, intentModeHybrid:

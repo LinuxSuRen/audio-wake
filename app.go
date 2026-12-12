@@ -260,7 +260,7 @@ func (a *App) GenerateKeyword(word string) (string, error) {
 		return "", errors.New("请先停止监听后再修改唤醒词")
 	}
 	cfg := a.cfg
-	line, err := makeKeywordLine(word, kwsTokensPath(cfg.KwsDir))
+	line, err := makeKeywordLine(word, kwsTokensPath(cfg.kwsDirResolved()))
 	if err != nil {
 		a.mu.Unlock()
 		return "", err
