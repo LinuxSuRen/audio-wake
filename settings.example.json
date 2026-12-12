@@ -19,6 +19,7 @@
   "voiceThreshold": 0.008,
   "keywordsThreshold": 0.25,
   "modelsDir": "",
+  "modelMirror": "https://files.m.daocloud.io/",
   "intentMode": "rules",
   "intentRules": [
     {

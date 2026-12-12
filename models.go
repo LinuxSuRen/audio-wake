@@ -23,6 +23,7 @@ import (
 
 const (
 	modelsHomeEnv          = "AUDIO_WAKE_HOME"
+	modelMirrorEnv         = "AUDIO_WAKE_MODEL_MIRROR"
 	defaultModelsHome      = ".audio-wake"
 	defaultModelsSubdir    = "models"
 	modelDownloadAttempts  = 3
@@ -173,6 +174,7 @@ func (s modelSpec) managedName() string {
 
 type modelManager struct {
 	root      string
+	mirror    string
 	log       func(kind, text string)
 	probe     func(dir string) modelResources
 	client    *http.Client
@@ -189,8 +191,13 @@ func newModelManager(cfg Config, logf func(kind, text string)) *modelManager {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	transport.TLSHandshakeTimeout = 15 * time.Second
+	mirror := strings.TrimSpace(os.Getenv(modelMirrorEnv))
+	if mirror == "" {
+		mirror = strings.TrimSpace(cfg.ModelMirror)
+	}
 	return &modelManager{
 		root:      cfg.modelsRoot(),
+		mirror:    mirror,
 		log:       logf,
 		probe:     probeModelResources,
 		retryWait: modelDownloadRetryWait,
@@ -202,24 +209,30 @@ func newModelManager(cfg Config, logf func(kind, text string)) *modelManager {
 	}
 }
 
-func defaultModelHosts() []string {
-	return []string{"github.com", "githubusercontent.com", "githubassets.com"}
-}
-
 func checkModelRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 5 {
 		return errors.New("下载重定向次数过多")
 	}
 	if req.URL.Scheme != "https" {
-		return fmt.Errorf("拒绝非 HTTPS 下载地址: %s", req.URL.String())
+		return fmt.Errorf("拒绝非 HTTPS 下载地址")
 	}
-	host := strings.ToLower(req.URL.Hostname())
-	for _, allowed := range defaultModelHosts() {
-		if host == allowed || strings.HasSuffix(host, "."+allowed) {
-			return nil
-		}
+	return nil
+}
+
+// mirrorModelURL 把官方地址改写成代理前缀 + 去掉协议头的原始地址。
+// 例如 https://files.m.daocloud.io/ + github.com/k2-fsa/...。
+func mirrorModelURL(mirror, original string) string {
+	mirror = strings.TrimSpace(mirror)
+	if mirror == "" {
+		return original
 	}
-	return fmt.Errorf("拒绝从非官方域名下载: %s", host)
+	target := strings.TrimPrefix(original, "https://")
+	target = strings.TrimPrefix(target, "http://")
+	return strings.TrimRight(mirror, "/") + "/" + target
+}
+
+func (m *modelManager) downloadURL(original string) string {
+	return mirrorModelURL(m.mirror, original)
 }
 
 func (m *modelManager) lockFor(name string) *sync.Mutex {
@@ -297,7 +310,11 @@ func (m *modelManager) ensure(ctx context.Context, spec modelSpec, final string)
 			case <-time.After(time.Duration(attempt-1) * m.retryWait):
 			}
 		}
-		m.log("info", fmt.Sprintf("开始下载%s（%s）…", spec.Name, humanBytes(spec.DownloadBytes)))
+		source := "官方"
+		if m.mirror != "" {
+			source = "代理"
+		}
+		m.log("info", fmt.Sprintf("开始下载%s（%s，%s）…", spec.Name, humanBytes(spec.DownloadBytes), source))
 		if err := m.install(ctx, spec, final); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -332,7 +349,7 @@ func (m *modelManager) install(ctx context.Context, spec modelSpec, final string
 	defer os.RemoveAll(work)
 
 	downloadPath := filepath.Join(work, "download")
-	sum, err := m.download(ctx, spec.ArchiveURL, downloadPath, spec.DownloadBytes, spec.Name)
+	sum, err := m.download(ctx, m.downloadURL(spec.ArchiveURL), downloadPath, spec.DownloadBytes, spec.Name)
 	if err != nil {
 		return err
 	}

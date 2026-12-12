@@ -300,6 +300,11 @@ func runEngine(ctx context.Context, c Config, a *App) error {
 	})
 	models.cleanupStale()
 	a.log("info", "模型目录："+models.root)
+	if models.mirror != "" {
+		a.log("info", "模型下载代理："+models.mirror)
+	} else {
+		a.log("info", "模型下载：直连官方地址")
+	}
 
 	prompt, err := loadPrompt(c.PromptFile)
 	if err != nil {

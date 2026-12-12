@@ -35,8 +35,9 @@ cd audio-wake-linux-arm64
 ./audio-wake
 ```
 
-首次加载模型时，程序会静默下载缺失文件到 `~/.audio-wake/models`，并校验 SHA256。
-可用 `AUDIO_WAKE_HOME` 环境变量或设置页的「统一模型目录」修改位置。无网络环境可先运行
+首次加载模型时，程序会通过默认的 DaoCloud 代理静默下载缺失文件到 `~/.audio-wake/models`，
+并校验 SHA256。可用 `AUDIO_WAKE_HOME` 环境变量或设置页的「统一模型目录」修改位置；
+也可在设置页修改「模型下载代理」，留空则直连 GitHub。无网络环境可先运行
 `./scripts/download-models.sh` 预置模型。
 
 如同时下载了 `SHA256SUMS`，解压前可用 `sha256sum --ignore-missing -c SHA256SUMS` 校验压缩包。
@@ -60,9 +61,9 @@ npm run build --prefix frontend
 go run .
 ```
 
-首次开始监听时会自动下载并校验缺失模型，保存到 `~/.audio-wake/models`。也可以先运行
+首次开始监听时会通过默认代理自动下载并校验缺失模型，保存到 `~/.audio-wake/models`。也可以先运行
 `./scripts/download-models.sh` 预置到同一目录；脚本适合无网络或批量部署环境，
-可用 `MODELS_DIR` 覆盖目标目录。
+可用 `MODELS_DIR` 覆盖目标目录。预置脚本默认直连 GitHub，不读取应用内代理设置。
 模型文件较大，不随仓库提交。
 从源码构建需要 Node.js 22 和 npm；修改前端后重新执行 `npm run build --prefix frontend`。
 前端资源嵌入二进制，运行发布包不需要 Node.js 或联网加载 UI。
@@ -585,6 +586,12 @@ MCP 服务器格式：
 在「语音与文件」可以修改「统一模型目录」，也可以单独覆盖各模型路径。
 留空表示使用统一目录；自定义路径只检查必需文件是否存在，**不会自动下载**，缺失时直接报错。
 统一目录中的模型会校验 SHA256，文件损坏会自动重新下载；自定义路径不会因为哈希不同而覆盖用户模型。
+
+模型下载默认走 `https://files.m.daocloud.io/` 代理，可在「模型下载代理」或
+`AUDIO_WAKE_MODEL_MIRROR` 环境变量中修改；留空则直连 GitHub。代理地址是前缀形式，
+程序会把官方地址的协议头去掉后接在代理后面，例如
+`https://files.m.daocloud.io/github.com/k2-fsa/...`。代理只改变下载路径，
+所有文件仍使用内置 SHA256 校验，镜像无法替换模型内容；介意请求经过第三方时可留空直连。
 
 加载前会检查可用内存和磁盘：唤醒、ASR 是必需模型，资源不足会启动失败；
 声纹模型不足会在启用时失败并提示关闭；离线 TTS 不足时 `auto` 模式回退到在线/eSpeak，

@@ -463,3 +463,75 @@ func TestStripURLErrorHidesSignedURL(t *testing.T) {
 		t.Fatalf("error leaks URL: %v", err)
 	}
 }
+
+func TestMirrorModelURL(t *testing.T) {
+	original := "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/demo.tar.bz2"
+	cases := []struct {
+		mirror string
+		want   string
+	}{
+		{"", original},
+		{"https://files.m.daocloud.io/", "https://files.m.daocloud.io/github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/demo.tar.bz2"},
+		{"https://files.m.daocloud.io", "https://files.m.daocloud.io/github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/demo.tar.bz2"},
+	}
+	for _, tc := range cases {
+		if got := mirrorModelURL(tc.mirror, original); got != tc.want {
+			t.Errorf("mirror %q = %q, want %q", tc.mirror, got, tc.want)
+		}
+	}
+}
+
+func TestModelManagerDownloadsFromMirror(t *testing.T) {
+	raw, _ := os.ReadFile(filepath.Join("testdata", "models", "tiny.tar.bz2"))
+	var requestPath atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestPath.Store(r.URL.Path)
+		_, _ = w.Write(raw)
+	}))
+	defer server.Close()
+	manager := testModelManager(t, t.TempDir(), modelResources{
+		MemoryAvailable: 1 << 40, MemoryKnown: true, DiskFree: 1 << 40, DiskKnown: true,
+	})
+	manager.mirror = server.URL + "/proxy"
+	manager.client = server.Client()
+	spec := tinyModelSpec("https://github.com/example/repo/releases/download/v1/tiny.tar.bz2", int64(len(raw)))
+
+	if _, err := manager.prepare(context.Background(), spec, ""); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	got, _ := requestPath.Load().(string)
+	want := "/proxy/github.com/example/repo/releases/download/v1/tiny.tar.bz2"
+	if got != want {
+		t.Fatalf("request path = %q, want %q", got, want)
+	}
+}
+
+func TestModelMirrorConfigAndEnv(t *testing.T) {
+	cfg := defaultConfig()
+	if cfg.ModelMirror != defaultModelMirror {
+		t.Fatalf("default mirror = %q", cfg.ModelMirror)
+	}
+	cfg.ModelMirror = "https://example.com/proxy/"
+	if err := cfg.validate(); err != nil {
+		t.Fatalf("valid mirror rejected: %v", err)
+	}
+	cfg.ModelMirror = "ftp://example.com/proxy/"
+	if err := cfg.validate(); err == nil {
+		t.Fatal("invalid mirror accepted")
+	}
+	cfg.ModelMirror = "https://example.com/proxy?token=1"
+	if err := cfg.validate(); err == nil {
+		t.Fatal("mirror with query accepted")
+	}
+	t.Setenv(modelMirrorEnv, "https://env.example/proxy/")
+	manager := newModelManager(Config{}, nil)
+	if manager.mirror != "https://env.example/proxy/" {
+		t.Fatalf("env mirror = %q", manager.mirror)
+	}
+	cfg = defaultConfig()
+	cfg.ModelMirror = "https://config.example/proxy/"
+	manager = newModelManager(cfg, nil)
+	if manager.mirror != "https://env.example/proxy/" {
+		t.Fatalf("env should override config mirror, got %q", manager.mirror)
+	}
+}

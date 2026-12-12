@@ -687,10 +687,10 @@ onBeforeUnmount(() => {
             <fieldset class="advanced-grid" :disabled="locked">
               <label>语音合成方式<select v-model="config.ttsEngine"><option value="auto">自动（在线 → 离线 → eSpeak NG）</option><option value="online">在线语音（失败时用 eSpeak NG）</option><option value="sherpa">离线模型（自然）</option><option value="espeak-ng">eSpeak NG（快速，需安装）</option></select></label>
               <label>在线语音地址<input v-model="config.ttsOnlineUrl" type="url" spellcheck="false"></label><label>在线语音模型<input v-model="config.ttsOnlineModel" spellcheck="false"></label><label>在线语音音色<input v-model="config.ttsOnlineVoice" spellcheck="false"></label><label>在线语音 API Key<input v-model="config.ttsOnlineApiKey" type="password" autocomplete="off"></label>
-              <label>统一模型目录<input v-model="config.modelsDir" spellcheck="false" placeholder="~/.audio-wake/models"></label><label>关键词文件<input v-model="config.keywordsFile" spellcheck="false"></label><label>提示音文件<input v-model="config.promptFile" spellcheck="false"></label>
+              <label>模型下载代理<input v-model="config.modelMirror" spellcheck="false" placeholder="https://files.m.daocloud.io/"></label><label>统一模型目录<input v-model="config.modelsDir" spellcheck="false" placeholder="~/.audio-wake/models"></label><label>关键词文件<input v-model="config.keywordsFile" spellcheck="false"></label><label>提示音文件<input v-model="config.promptFile" spellcheck="false"></label>
               <label>唤醒模型目录（覆盖）<input v-model="config.kwsDir" spellcheck="false" placeholder="留空使用统一目录"></label><label>识别模型目录（覆盖）<input v-model="config.asrDir" spellcheck="false" placeholder="留空使用统一目录"></label><label>语音合成模型目录（覆盖）<input v-model="config.ttsDir" spellcheck="false" placeholder="留空使用统一目录"></label><label>声纹模型文件（覆盖）<input v-model="config.speakerModel" spellcheck="false" placeholder="留空使用统一目录"></label>
             </fieldset>
-            <p class="hint">模型文件缺失时会在加载前静默下载到统一模型目录，并校验 SHA256；可用内存或磁盘不足时不会下载。自定义路径只校验、不自动下载。修改目录或启用状态后需重新开始监听。</p>
+            <p class="hint">模型文件缺失时会在加载前静默下载到统一模型目录，并校验 SHA256；可用内存或磁盘不足时不会下载。模型下载默认走 DaoCloud 代理，留空则直连官方地址；代理内容同样校验 SHA256。自定义路径只校验、不自动下载。修改目录或启用状态后需重新开始监听。</p>
             <p class="hint">在线语音会把播报文本发送到所配置的服务，可能产生费用。</p>
             <label class="switch-row"><input v-model="config.ttsCacheEnabled" :disabled="locked" type="checkbox">缓存高频重复语音，减少重复合成</label>
             <fieldset class="settings-grid" :disabled="locked || !config.ttsCacheEnabled">

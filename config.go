@@ -14,6 +14,7 @@ import (
 )
 
 const (
+	defaultModelMirror      = "https://files.m.daocloud.io/"
 	legacyKwsDir            = "models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
 	legacyAsrDir            = "models/paraformer-zh-small"
 	legacyTTSDir            = "models/vits-melo-tts-zh_en"
@@ -84,6 +85,7 @@ type IntentRule struct {
 // Config 是界面可编辑、并持久化到 settings.json 的全部设置。
 type Config struct {
 	ModelsDir              string  `json:"modelsDir"`
+	ModelMirror            string  `json:"modelMirror"`
 	KwsDir                 string  `json:"kwsDir"`
 	KeywordsFile           string  `json:"keywordsFile"`
 	AsrDir                 string  `json:"asrDir"`
@@ -198,6 +200,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 
 func defaultConfig() Config {
 	return Config{
+		ModelMirror:            defaultModelMirror,
 		KwsDir:                 "",
 		KeywordsFile:           defaultKeywordsFile,
 		AsrDir:                 "",
@@ -278,6 +281,7 @@ func saveConfig(path string, c Config) error {
 
 func (c *Config) normalize() {
 	c.ModelsDir = strings.TrimSpace(c.ModelsDir)
+	c.ModelMirror = strings.TrimSpace(c.ModelMirror)
 	c.KwsDir = strings.TrimSpace(c.KwsDir)
 	c.KeywordsFile = strings.TrimSpace(c.KeywordsFile)
 	c.AsrDir = strings.TrimSpace(c.AsrDir)
@@ -486,6 +490,15 @@ func (c Config) validate() error {
 	}
 	if c.LLMMaxTools < 1 || c.LLMMaxTools > 64 {
 		return fmt.Errorf("最多工具数需在 1～64 之间")
+	}
+	if c.ModelMirror != "" {
+		if err := validateHTTPURL(c.ModelMirror); err != nil {
+			return fmt.Errorf("模型下载代理无效: %w", err)
+		}
+		u, _ := url.Parse(c.ModelMirror)
+		if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("模型下载代理不能包含用户信息、查询参数或片段")
+		}
 	}
 	switch c.IntentMode {
 	case intentModeOff, intentModeRules, intentModeLLM, intentModeHybrid:
