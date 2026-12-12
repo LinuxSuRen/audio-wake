@@ -23,6 +23,15 @@ type IntentStatus struct {
 	LastAt     string     `json:"lastAt"`
 }
 
+// MCP 后台重连节奏：5 秒、10 秒、20 秒，之后固定 30 秒一次。
+// 变量形式便于测试缩短等待时间。
+var (
+	mcpRetryInitialDelay = 5 * time.Second
+	mcpRetryMaxDelay     = 30 * time.Second
+)
+
+const mcpRetryConnectTimeout = 10 * time.Second
+
 func (a *App) dispatchIntent(request intentRequest) {
 	a.mu.Lock()
 	ch := a.intentCh
@@ -49,14 +58,50 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 	}()
 
 	mgr := newMCPManager()
-	defer mgr.Close()
+	// 语音刷新会替换 mgr，退出时必须关闭当前管理器而不是最初那个。
+	defer func() { mgr.Close() }()
+
+	// 后台重连状态：按逐渐延长的间隔补齐尚未连上的 MCP 服务器。
+	retryDelay := mcpRetryInitialDelay
+	retryAttempts := 0
+	var retryTimer *time.Timer
+	stopRetry := func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+			retryTimer = nil
+		}
+	}
+	defer stopRetry()
+	scheduleRetry := func() {
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(retryDelay)
+		}
+	}
+	retryC := func() <-chan time.Time {
+		if retryTimer == nil {
+			return nil
+		}
+		return retryTimer.C
+	}
+	resetRetry := func() {
+		stopRetry()
+		retryDelay = mcpRetryInitialDelay
+		retryAttempts = 0
+	}
+	needsMCPRetry := func() bool {
+		return hasEnabledMCPServer(cfg) && mgr.ConnectedServers() < enabledMCPServerCount(cfg)
+	}
 
 	a.connectMCP(ctx, mgr, cfg)
 	if ctx.Err() != nil {
 		return
 	}
 	if hasEnabledMCPServer(cfg) && len(mgr.Tools()) == 0 {
-		a.requestSpokenAnswer(ctx, "设备控制工具加载失败，我会在需要时重新尝试连接。")
+		if needsMCPRetry() {
+			a.requestSpokenAnswer(ctx, "设备控制工具暂时不可用，我会在后台持续尝试连接。")
+		} else {
+			a.requestSpokenAnswer(ctx, "设备控制工具没有可用工具，请检查 MCP 服务器。")
+		}
 	}
 
 	var client *llmClient
@@ -78,9 +123,26 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 			cached.native.pending != nil && now.Before(cached.native.pending.expiresAt)
 	}
 	for {
+		// 没有连接上全部启用的服务器时保持后台重试；全部就绪后清空退避。
+		if needsMCPRetry() {
+			scheduleRetry()
+		} else {
+			resetRetry()
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-retryC():
+			// 定时器已触发：先清空计时器，再延长下一次重试间隔。
+			retryTimer = nil
+			retryAttempts++
+			retryDelay *= 2
+			if retryDelay > mcpRetryMaxDelay {
+				retryDelay = mcpRetryMaxDelay
+			}
+			if needsMCPRetry() {
+				a.retryMCPConnection(ctx, mgr, cfg, retryAttempts)
+			}
 		case request, ok := <-jobs:
 			if !ok {
 				return
@@ -147,11 +209,14 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 				a.mu.Lock()
 				latest := a.cfg
 				a.mu.Unlock()
-				cfg.MCPServers = latest.MCPServers
-				cfg.LLMMaxTools = latest.LLMMaxTools
-				cfg.MCPAutoRun = latest.MCPAutoRun
+				// 先在新配置上完成连接，成功后才替换运行中的 cfg 和管理器；
+				// 否则后台重连会把新配置的服务器补进保留的旧管理器。
+				nextCfg := cfg
+				nextCfg.MCPServers = latest.MCPServers
+				nextCfg.LLMMaxTools = latest.LLMMaxTools
+				nextCfg.MCPAutoRun = latest.MCPAutoRun
 				next := newMCPManager()
-				report := next.Connect(turnCtx, cfg)
+				report := next.Connect(turnCtx, nextCfg)
 				if ctx.Err() != nil {
 					next.Close()
 					return
@@ -159,7 +224,7 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 				for _, warning := range report.Warnings {
 					a.logFor(turnCtx, "error", warning)
 				}
-				if report.Servers < enabledMCPServerCount(cfg) {
+				if report.Servers < enabledMCPServerCount(nextCfg) {
 					next.Close()
 					a.setIntentTools(mgr.Tools())
 					msg := "最新配置未能全部连接，已保留原有工具；请查看设置页中的错误记录。"
@@ -167,6 +232,7 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 					a.requestSpokenAnswer(turnCtx, msg)
 					continue
 				}
+				cfg = nextCfg
 				old := mgr
 				mgr = next
 				a.setIntentTools(mgr.Tools())
@@ -237,7 +303,7 @@ func enabledMCPServerCount(cfg Config) int {
 
 func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) mcpReport {
 	a.log("info", "正在连接 MCP 服务器…")
-	rep := mgr.Connect(ctx, cfg)
+	rep := mgr.ConnectMissing(ctx, cfg)
 	if ctx.Err() != nil {
 		return rep
 	}
@@ -252,6 +318,27 @@ func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) mcpRe
 		a.log("info", fmt.Sprintf("语义理解已就绪：%d 个 MCP 工具", len(tools)))
 	}
 	return rep
+}
+
+// retryMCPConnection 在监听期间补齐尚未连上的 MCP 服务器。
+// 连接成功后工具立即接入当前助手，不需要重新开始监听。
+func (a *App) retryMCPConnection(ctx context.Context, mgr *mcpManager, cfg Config, attempt int) {
+	enabled := enabledMCPServerCount(cfg)
+	cctx, cancel := context.WithTimeout(ctx, mcpRetryConnectTimeout)
+	rep := mgr.ConnectMissing(cctx, cfg)
+	cancel()
+	if ctx.Err() != nil {
+		return
+	}
+	a.setIntentTools(mgr.Tools())
+	if rep.Servers >= enabled {
+		a.log("info", fmt.Sprintf("MCP 已连接：%d 个服务器，%d 个工具，助手已接入", rep.Servers, rep.Tools))
+		return
+	}
+	// 持续重连时不重复刷屏，只在最初几次提示进度。
+	if attempt <= 3 {
+		a.log("info", fmt.Sprintf("MCP 尚未全部连接（%d/%d 个服务器），后台会继续重试", rep.Servers, enabled))
+	}
 }
 
 func isMCPReloadRequest(text string) bool {

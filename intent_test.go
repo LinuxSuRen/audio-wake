@@ -14,7 +14,21 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+// setMCPRetryInterval 调整后台重连的等待时间，便于测试快速触发。
+// 必须等 worker 退出后再恢复，避免数据竞争。
+func setMCPRetryInterval(t *testing.T, initial, maxDelay time.Duration) {
+	t.Helper()
+	oldInitial, oldMax := mcpRetryInitialDelay, mcpRetryMaxDelay
+	mcpRetryInitialDelay, mcpRetryMaxDelay = initial, maxDelay
+	t.Cleanup(func() {
+		mcpRetryInitialDelay, mcpRetryMaxDelay = oldInitial, oldMax
+	})
+}
+
 func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
+	// 本用例验证指令到达时的立即重连，关闭后台定时重连以免互相干扰。
+	setMCPRetryInterval(t, time.Hour, time.Hour)
+
 	var available atomic.Bool
 	var calls atomic.Int32
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
@@ -52,7 +66,7 @@ func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
 
 	select {
 	case msg := <-app.voicePrompts:
-		if !strings.Contains(msg.text, "加载失败") {
+		if !strings.Contains(msg.text, "持续尝试") {
 			t.Fatalf("startup message = %q", msg.text)
 		}
 	case <-time.After(5 * time.Second):
@@ -97,7 +111,84 @@ func TestIntentWorkerReconnectsAndHandlesOriginalRequest(t *testing.T) {
 	}
 }
 
+func TestIntentWorkerKeepsRetryingMCPAfterStartup(t *testing.T) {
+	// 启动时 MCP 服务还没就绪：助手应先正常启动，并在后台持续重连，
+	// 连接成功后自动加载工具，无需重新开始监听。
+	setMCPRetryInterval(t, 20*time.Millisecond, 40*time.Millisecond)
+
+	var available atomic.Bool
+	var calls atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "status", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "正常"}}}, nil, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !available.Load() {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer httpServer.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeRules
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: httpServer.URL}}
+	cfg.IntentRules = []IntentRule{{Keywords: []string{"状态"}, Tool: "panel.status"}}
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 8)
+	jobs := make(chan intentRequest, 1)
+	done := make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	go app.runIntentWorker(ctx, cfg, jobs, done)
+	defer func() { cancel(); <-done }()
+
+	select {
+	case msg := <-app.voicePrompts:
+		if !strings.Contains(msg.text, "持续尝试") {
+			t.Fatalf("startup message = %q", msg.text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup failure was not spoken")
+	}
+	if tools := app.state().Intent.Tools; len(tools) != 0 {
+		t.Fatalf("tools loaded before MCP was available: %+v", tools)
+	}
+
+	available.Store(true)
+	deadline := time.After(5 * time.Second)
+	for {
+		tools := app.state().Intent.Tools
+		if len(tools) == 1 && tools[0].Name == "panel__status" {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("MCP tools were not loaded by background retry; tools = %+v", tools)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	jobs <- newIntentRequest("查询状态", speakerIdentity{})
+	deadline = time.After(5 * time.Second)
+	for calls.Load() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("request was not handled after background reconnect")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 func TestIntentWorkerLocalCommandDoesNotReconnectMCP(t *testing.T) {
+	// 本用例验证本地命令不会触发同步重连，关闭后台定时重连以免统计被打扰。
+	setMCPRetryInterval(t, time.Hour, time.Hour)
+
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)

@@ -61,11 +61,12 @@ func (d switchDevice) argumentName() string {
 }
 
 type mcpManager struct {
-	mu          sync.Mutex
-	sessions    []*mcp.ClientSession
-	bindings    map[string]mcpBinding
-	tools       []ToolInfo
-	searchIndex map[string]map[string]struct{}
+	mu           sync.Mutex
+	sessions     map[string]*mcp.ClientSession // 按配置中的服务器位置和名称索引
+	remoteSkills map[string][]remoteSkillInfo  // 按会话键保存的远程 Skill 元数据，仅内存
+	bindings     map[string]mcpBinding
+	tools        []ToolInfo
+	searchIndex  map[string]map[string]struct{}
 }
 
 type mcpReport struct {
@@ -76,26 +77,48 @@ type mcpReport struct {
 
 func newMCPManager() *mcpManager {
 	return &mcpManager{
-		bindings:    make(map[string]mcpBinding),
-		searchIndex: make(map[string]map[string]struct{}),
+		sessions:     make(map[string]*mcp.ClientSession),
+		remoteSkills: make(map[string][]remoteSkillInfo),
+		bindings:     make(map[string]mcpBinding),
+		searchIndex:  make(map[string]map[string]struct{}),
 	}
 }
 
-// Connect 连接所有启用的 MCP 服务器，并缓存工具列表。
+// mcpServerKey 标识配置中的一个服务器位置。用位置而不是名称，
+// 是为了兼容未命名服务器和同名服务器。
+func mcpServerKey(index int, srv MCPServerConfig) string {
+	name := srv.Name
+	if name == "" {
+		name = fmt.Sprintf("server%d", index+1)
+	}
+	return fmt.Sprintf("%d:%s", index, name)
+}
+
+// Connect 关闭现有会话后重新连接所有启用的 MCP 服务器。
 func (m *mcpManager) Connect(ctx context.Context, cfg Config) mcpReport {
 	m.Close()
+	return m.ConnectMissing(ctx, cfg)
+}
+
+// ConnectMissing 只连接尚未连上的 MCP 服务器，已连接的会话保持可用。
+// 监听期间的持续重连使用它，避免反复启动 stdio 服务或中断正在工作的工具。
+func (m *mcpManager) ConnectMissing(ctx context.Context, cfg Config) mcpReport {
 	var rep mcpReport
 
 	for i, srv := range cfg.MCPServers {
-		if ctx.Err() != nil {
-			break
-		}
 		if srv.Disabled {
 			continue
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		name := srv.Name
 		if name == "" {
 			name = fmt.Sprintf("server%d", i+1)
+		}
+		key := mcpServerKey(i, srv)
+		if m.connected(key) {
+			continue
 		}
 		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		session, err := connectMCPSession(sctx, srv)
@@ -103,10 +126,13 @@ func (m *mcpManager) Connect(ctx context.Context, cfg Config) mcpReport {
 			var tools []*mcp.Tool
 			tools, err = listAllTools(sctx, session)
 			if err == nil {
+				remote := discoverMCPSkills(sctx, session, name, key)
 				m.mu.Lock()
-				m.sessions = append(m.sessions, session)
+				m.sessions[key] = session
+				if len(remote) > 0 {
+					m.remoteSkills[key] = remote
+				}
 				m.mu.Unlock()
-				rep.Servers++
 				for _, tool := range tools {
 					m.addTool(name, session, tool)
 				}
@@ -123,9 +149,202 @@ func (m *mcpManager) Connect(ctx context.Context, cfg Config) mcpReport {
 
 	m.mu.Lock()
 	sort.Slice(m.tools, func(i, j int) bool { return m.tools[i].Name < m.tools[j].Name })
+	rep.Servers = len(m.sessions)
 	rep.Tools = len(m.tools)
 	m.mu.Unlock()
 	return rep
+}
+
+func (m *mcpManager) connected(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.sessions[key]
+	return ok
+}
+
+// ConnectedServers 返回当前保持连接的 MCP 服务器数量。
+func (m *mcpManager) ConnectedServers() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions)
+}
+
+// remoteSkillInfo 是一个远程 MCP Skill 的内存元数据。
+// 只存在于进程内存，不写入 skills/ 目录或任何持久化存储；正文按需实时读取。
+type remoteSkillInfo struct {
+	Server      string `json:"server"`      // 服务器显示名
+	Key         string `json:"-"`           // 所属会话的内部键
+	Name        string `json:"name"`        // 服务端 frontmatter 中的名称
+	Description string `json:"description"` // 服务端 frontmatter 中的描述
+	URI         string `json:"uri"`         // 正文的资源 URI
+	LoadName    string `json:"loadName"`    // 服务器__名，模型加载时使用的名称
+}
+
+// mcpSkillEntry 与 MCP Skills 扩展的 skills/list 结果结构对应。
+type mcpSkillResource struct {
+	URI    string `json:"uri"`
+	Digest string `json:"digest,omitempty"`
+	Size   int    `json:"size,omitempty"`
+}
+
+type mcpSkillEntry struct {
+	URI         string             `json:"uri"`
+	Frontmatter map[string]any     `json:"frontmatter,omitempty"`
+	Resources   []mcpSkillResource `json:"resources,omitempty"`
+}
+
+type skillsListParams struct {
+	mcp.ParamsBase
+	Cursor string `json:"cursor,omitempty"`
+}
+
+type skillsListResult struct {
+	mcp.ResultBase
+	mcp.Cacheable
+	ResultType string          `json:"resultType,omitempty"`
+	Skills     []mcpSkillEntry `json:"skills"`
+}
+
+const (
+	mcpSkillsExtension  = "io.modelcontextprotocol/skills"
+	mcpSkillsListMethod = "skills/list"
+	maxRemoteSkillCount = 64
+)
+
+// discoverMCPSkills 在会话建立后探测远程 Skills。
+// 服务器声明了 Skills 扩展时调用 skills/list，把元数据保存在内存中；
+// 未声明或调用失败都只记录警告，不影响工具的加载。
+func discoverMCPSkills(ctx context.Context, session *mcp.ClientSession, server, key string) []remoteSkillInfo {
+	result := session.InitializeResult()
+	if result == nil || !mcpServerDeclaresSkills(result) {
+		return nil
+	}
+	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	res, err := mcp.CallCustomMethod[*skillsListParams, *skillsListResult](sctx, session, mcpSkillsListMethod, &skillsListParams{})
+	if err != nil {
+		return nil
+	}
+	skills := make([]remoteSkillInfo, 0, len(res.Skills))
+	for _, entry := range res.Skills {
+		if len(skills) >= maxRemoteSkillCount {
+			break
+		}
+		info, ok := mcpSkillEntryToInfo(entry, server, key)
+		if !ok {
+			continue
+		}
+		skills = append(skills, info)
+	}
+	return skills
+}
+
+func mcpServerDeclaresSkills(result *mcp.InitializeResult) bool {
+	if result.Capabilities == nil || result.Capabilities.Extensions == nil {
+		return false
+	}
+	_, ok := result.Capabilities.Extensions[mcpSkillsExtension]
+	return ok
+}
+
+// mcpSkillEntryToInfo 从 skills/list 条目提取名称、描述和正文 URI。
+// 正文 URI 优先用条目 resources 里的第一个 SKILL.md 资源，其次回退条目自身的 URI。
+func mcpSkillEntryToInfo(entry mcpSkillEntry, server, key string) (remoteSkillInfo, bool) {
+	name, _ := entry.Frontmatter["name"].(string)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return remoteSkillInfo{}, false
+	}
+	description, _ := entry.Frontmatter["description"].(string)
+	description = strings.TrimSpace(description)
+	uri := entry.URI
+	for _, resource := range entry.Resources {
+		if resource.URI != "" {
+			uri = resource.URI
+			break
+		}
+	}
+	if uri == "" {
+		return remoteSkillInfo{}, false
+	}
+	return remoteSkillInfo{
+		Server:      server,
+		Key:         key,
+		Name:        name,
+		Description: description,
+		URI:         uri,
+		LoadName:    sanitizeMCPName(server) + "__" + sanitizeMCPName(name),
+	}, true
+}
+
+// RemoteSkills 返回所有远程 Skill 元数据的副本。
+func (m *mcpManager) RemoteSkills() []remoteSkillInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []remoteSkillInfo
+	for _, skills := range m.remoteSkills {
+		out = append(out, skills...)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].LoadName < out[j].LoadName })
+	return out
+}
+
+// RemoteSkillBody 按加载名查找远程 Skill 并实时读取正文。
+// 返回的正文只存在于当前调用中，不写盘、不缓存。
+func (m *mcpManager) RemoteSkillBody(ctx context.Context, loadName string) (remoteSkillInfo, string, error) {
+	m.mu.Lock()
+	var found *remoteSkillInfo
+	for _, skills := range m.remoteSkills {
+		for i := range skills {
+			if skills[i].LoadName == loadName {
+				found = &skills[i]
+			}
+		}
+	}
+	if found == nil {
+		m.mu.Unlock()
+		return remoteSkillInfo{}, "", fmt.Errorf("不存在远程 Skill %q", loadName)
+	}
+	info := *found
+	m.mu.Unlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := m.sessionByKey(info.Key).ReadResource(cctx, &mcp.ReadResourceParams{URI: info.URI})
+	if err != nil {
+		return info, "", fmt.Errorf("读取远程 Skill %s 失败: %w", loadName, err)
+	}
+	body := remoteSkillBody(res)
+	if strings.TrimSpace(body) == "" {
+		return info, "", fmt.Errorf("远程 Skill %s 的正文为空", loadName)
+	}
+	if len(body) > maxSkillBodyBytes {
+		return info, "", fmt.Errorf("远程 Skill %s 的正文超过大小上限 %d 字节", loadName, maxSkillBodyBytes)
+	}
+	return info, body, nil
+}
+
+func (m *mcpManager) sessionByKey(key string) *mcp.ClientSession {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessions[key]
+}
+
+func remoteSkillBody(res *mcp.ReadResourceResult) string {
+	if res == nil {
+		return ""
+	}
+	for _, content := range res.Contents {
+		if content == nil || content.Text == "" {
+			continue
+		}
+		mime := strings.ToLower(content.MIMEType)
+		if mime != "" && !strings.Contains(mime, "text") && !strings.Contains(mime, "markdown") {
+			continue
+		}
+		return strings.TrimSpace(content.Text)
+	}
+	return ""
 }
 
 func (m *mcpManager) addTool(server string, session *mcp.ClientSession, tool *mcp.Tool) {
@@ -452,6 +671,13 @@ func (m *mcpManager) Call(ctx context.Context, name string, args map[string]any)
 
 func (m *mcpManager) invalidateSession(session *mcp.ClientSession) {
 	m.mu.Lock()
+	for key, s := range m.sessions {
+		if s == session {
+			delete(m.sessions, key)
+			delete(m.remoteSkills, key)
+			break
+		}
+	}
 	for name, binding := range m.bindings {
 		if binding.session == session {
 			delete(m.bindings, name)
@@ -465,20 +691,18 @@ func (m *mcpManager) invalidateSession(session *mcp.ClientSession) {
 	}
 	m.tools = tools
 	m.rebuildSearchIndexLocked()
-	for i, s := range m.sessions {
-		if s == session {
-			m.sessions = append(m.sessions[:i], m.sessions[i+1:]...)
-			break
-		}
-	}
 	m.mu.Unlock()
 	_ = session.Close()
 }
 
 func (m *mcpManager) Close() {
 	m.mu.Lock()
-	sessions := m.sessions
-	m.sessions = nil
+	sessions := make([]*mcp.ClientSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.sessions = make(map[string]*mcp.ClientSession)
+	m.remoteSkills = make(map[string][]remoteSkillInfo)
 	m.bindings = make(map[string]mcpBinding)
 	m.tools = nil
 	m.searchIndex = make(map[string]map[string]struct{})
@@ -489,10 +713,16 @@ func (m *mcpManager) Close() {
 }
 
 func connectMCPSession(ctx context.Context, srv MCPServerConfig) (*mcp.ClientSession, error) {
+	capabilities := &mcp.ClientCapabilities{}
+	// 声明支持 MCP Skills 扩展；不声明的话，支持该扩展的服务器不会暴露 Skills。
+	capabilities.AddExtension(mcpSkillsExtension, nil)
 	client := mcp.NewClient(&mcp.Implementation{
 		Name:    "xiaopai",
 		Version: "0.2.0",
-	}, nil)
+	}, &mcp.ClientOptions{Capabilities: capabilities})
+	if err := mcp.AddSendingCustomMethod[*skillsListParams, *skillsListResult](client, mcpSkillsListMethod); err != nil {
+		return nil, err
+	}
 
 	var transport mcp.Transport
 	if srv.URL != "" {

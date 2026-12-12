@@ -147,14 +147,17 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 		return
 	}
 	skills := skillsCatalog{}
+	var remoteSkills []remoteSkillInfo
 	skillsEnabled := cfg.SkillsEnabled && cfg.IntentUsesLLM()
 	skillsPrompt := ""
 	skillTool := ToolInfo{}
 	hasSkillTool := false
 	if skillsEnabled {
 		skills = a.skillsSnapshot()
-		skillsPrompt = skills.prompt(skillMaxActive(cfg))
-		skillTool, hasSkillTool = skills.toolInfo()
+		// 远程 Skill 元数据只存在于 MCP 管理器内存；服务器不可达时自然不可用。
+		remoteSkills = mgr.RemoteSkills()
+		skillsPrompt = skills.prompt(remoteSkills, skillMaxActive(cfg))
+		skillTool, hasSkillTool = skills.toolInfo(remoteSkills)
 	}
 	systemPrompt := func(afterTool bool) string {
 		return nativePrompt(memory, cfg.MemoryEnabled, afterTool) + speakerPrompt(ctx) + skillsPrompt
@@ -354,11 +357,21 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 			continue
 		}
 		if hasSkillTool && call.toolName() == loadSkillToolName {
-			result, loaded := loadSkillForTurn(skills, call, skillMaxActive(cfg), loadedSkills)
+			result, loaded, remote := loadSkillForTurn(skills, remoteSkills, call, skillMaxActive(cfg), loadedSkills)
 			messages = append(messages, response, nativeMessage{Role: "tool", ToolCallID: call.ID, Content: result})
 			if loaded != nil {
 				messages = append(messages, nativeMessage{Role: "system", Content: skillInstruction(*loaded)})
 				a.logFor(ctx, "intent", fmt.Sprintf("加载 Skill「%s」：正文 %d 字节（约 %d tokens，按字节保守估算），本轮已加载 %d/%d，额外 1 次模型调用", loaded.Name, loaded.Bytes, (loaded.Bytes+1)/2, len(loadedSkills), skillMaxActive(cfg)))
+			} else if remote != nil {
+				// 远程正文实时读取：不写盘、不缓存，服务器不可达时本轮直接失败。
+				info, body, err := mgr.RemoteSkillBody(ctx, remote.LoadName)
+				if err != nil {
+					messages = append(messages, nativeMessage{Role: "system", Content: "远程 Skill 加载失败：" + err.Error() + "。请基于已有信息继续，不要重试读取。"})
+					a.logFor(ctx, "error", fmt.Sprintf("读取远程 Skill「%s」失败: %v", remote.LoadName, err))
+				} else {
+					messages = append(messages, nativeMessage{Role: "system", Content: remoteSkillInstruction(info, body)})
+					a.logFor(ctx, "intent", fmt.Sprintf("加载远程 Skill「%s」（服务器 %s）：正文 %d 字节（约 %d tokens，按字节保守估算），本轮已加载 %d/%d，额外 1 次模型调用", info.Name, info.Server, len(body), (len(body)+1)/2, len(loadedSkills), skillMaxActive(cfg)))
+				}
 			}
 			continue
 		}
