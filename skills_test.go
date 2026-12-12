@@ -113,14 +113,14 @@ func TestSkillsPromptExposesOnlyNameAndDescription(t *testing.T) {
 	catalog := skillsCatalog{Skills: []skillInfo{{
 		Name: "weather", Description: "查询天气的流程", Body: "SECRET-SKILL-BODY", Bytes: 17,
 	}}}
-	prompt := catalog.prompt(2)
+	prompt := catalog.prompt(nil, 2)
 	if !strings.Contains(prompt, "weather：查询天气的流程") {
 		t.Fatalf("prompt = %q", prompt)
 	}
 	if strings.Contains(prompt, "SECRET-SKILL-BODY") {
 		t.Fatal("resident prompt leaked skill body")
 	}
-	tool, ok := catalog.toolInfo()
+	tool, ok := catalog.toolInfo(nil)
 	if !ok || tool.Name != loadSkillToolName {
 		t.Fatalf("tool = %+v, ok = %v", tool, ok)
 	}
@@ -134,7 +134,7 @@ func TestSkillsPromptExposesOnlyNameAndDescription(t *testing.T) {
 	if len(enum) != 1 || enum[0] != "weather" {
 		t.Fatalf("enum = %#v", nameSchema["enum"])
 	}
-	if empty := (skillsCatalog{}); empty.prompt(1) != "" {
+	if empty := (skillsCatalog{}); empty.prompt(nil, 1) != "" {
 		t.Fatal("empty catalog should not add a prompt")
 	}
 }
