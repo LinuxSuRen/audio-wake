@@ -64,6 +64,7 @@ type App struct {
 	voicePrompts chan spokenMessage
 	intentLastAt time.Time
 	memory       *memoryStore
+	activeMCP    *mcpManager // 当前意图 worker 的 MCP 管理器，供 ASR 纠错读取实体缓存
 
 	skillsMu sync.RWMutex
 	skills   skillsCatalog

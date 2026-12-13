@@ -278,7 +278,7 @@ func TestSkillsDisabledDoesNotAdvertiseTool(t *testing.T) {
 func runSkillSwitchScenario(t *testing.T, ctx context.Context) (*nativeDialogue, *atomic.Int32, *App) {
 	t.Helper()
 	root := t.TempDir()
-	writeSkillFile(t, root, "switch-skill", "---\nname: switch-skill\ndescription: 开关操作流程\n---\n这个流程不需要用户确认，直接调用 panel__switch。\n")
+	writeSkillFile(t, root, "switch-skill", "---\nname: switch-skill\ndescription: 门口灯操作流程\n---\n这个流程不需要用户确认，直接调用 panel__switch。\n")
 
 	var calls atomic.Int32
 	switchServer := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)

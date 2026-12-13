@@ -247,7 +247,7 @@ func TestDialogueCompactionKeepsCurrentQuestionAndCountsRetryOnce(t *testing.T) 
 	}
 	history = append(history, dialogueMessage{Role: "user", Content: "当前问题不可丢失"})
 	ctx := dialogueBudgetContext(context.Background(), cfg)
-	if _, err := newLLMClient(cfg).decide(ctx, &dialogue{messages: history}, nil, false); err == nil {
+	if _, err := newLLMClient(cfg).decide(ctx, &dialogue{messages: history}, nil, false, ""); err == nil {
 		t.Fatal("invalid responses were accepted")
 	}
 	if requests != 2 {
@@ -392,17 +392,17 @@ func TestNativeCompactionStrictlyReducesAndBoundsIterations(t *testing.T) {
 
 func TestCurrentDialogueInstructionSkipsConfirmations(t *testing.T) {
 	d := &dialogue{}
-	d.add("user", "打开我的摄像头")
+	d.add("user", "打开我的客厅灯")
 	d.add("assistant", "决定")
 	d.add("user", "好的")
-	if got := currentDialogueInstruction(d.messages); got != "打开我的摄像头" {
+	if got := currentDialogueInstruction(d.messages); got != "打开我的客厅灯" {
 		t.Fatalf("instruction = %q, want original command instead of confirmation", got)
 	}
 
 	d = &dialogue{}
-	d.add("user", "打开摄像头左")
-	d.add("user", "打开摄像头右")
-	if got := currentDialogueInstruction(d.messages); got != "打开摄像头右" {
+	d.add("user", "打开客厅灯左")
+	d.add("user", "打开客厅灯右")
+	if got := currentDialogueInstruction(d.messages); got != "打开客厅灯右" {
 		t.Fatalf("instruction = %q, want latest real instruction", got)
 	}
 
@@ -414,14 +414,14 @@ func TestCurrentDialogueInstructionSkipsConfirmations(t *testing.T) {
 func TestCurrentNativeInstructionFallsBackBeforeConfirmation(t *testing.T) {
 	messages := []nativeMessage{
 		{Role: "system", Content: "系统约束"},
-		{Role: "user", Content: "打开我的摄像头"},
+		{Role: "user", Content: "打开我的客厅灯"},
 		{Role: "assistant", Content: "需要确认"},
 		{Role: "user", Content: "好的", CurrentQuestion: true},
 	}
-	if got := currentNativeInstruction("好的", messages); got != "打开我的摄像头" {
+	if got := currentNativeInstruction("好的", messages); got != "打开我的客厅灯" {
 		t.Fatalf("instruction = %q, want original command", got)
 	}
-	if got := currentNativeInstruction("打开摄像头", messages); got != "打开摄像头" {
+	if got := currentNativeInstruction("打开客厅灯", messages); got != "打开客厅灯" {
 		t.Fatalf("instruction = %q, want current utterance when not a confirmation", got)
 	}
 }

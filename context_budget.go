@@ -149,7 +149,7 @@ func contextBudgetError(estimate, reserve, limit int, reason string) error {
 }
 
 // currentDialogueInstruction 返回最近一条携带真实指令的用户消息，
-// 跳过工具数据和纯确认语（如“好的”“是”），用于开关名称与用户原话的匹配。
+// 跳过工具数据和纯确认语（如“好的”“是”），用于实体名称与用户原话的匹配。
 func currentDialogueInstruction(messages []dialogueMessage) string {
 	for i := len(messages) - 1; i >= 0; i-- {
 		if messages[i].Role != "user" {
