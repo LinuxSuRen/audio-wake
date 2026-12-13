@@ -397,6 +397,15 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 		d.pending = nil
 		switch confirmationResponse(text) {
 		case 1:
+			if cfg.ConfirmSamePerson && pending.speakerID != "" {
+				if confirmID := turnFromContext(ctx).Speaker.ID; confirmID != pending.speakerID {
+					msg := "这项操作需要由发起者本人确认，但确认的声音与发起者不一致，因此没有执行。请发起者本人说“确认执行”。"
+					a.logFor(ctx, "intent", msg)
+					a.finishIntentFor(ctx, "", "", msg, nil)
+					a.requestSpokenReply(ctx, msg)
+					return
+				}
+			}
 			d.addQuestion(text)
 			if pending.fromRule {
 				a.setIntentSource("rule", "")

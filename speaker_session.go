@@ -34,7 +34,9 @@ func turnFromContext(ctx context.Context) speakerTurn {
 }
 
 func confirmationOwnerKnown(ctx context.Context, cfg Config) bool {
-	if !cfg.SpeakerEnabled {
+	if !cfg.SpeakerEnabled || !cfg.ConfirmSamePerson {
+		// Same-person confirmation is opt-in; by default any speaker may
+		// confirm, matching the previous behaviour when speaker ID is absent.
 		return true
 	}
 	turn, scoped := ctx.Value(speakerTurnKey{}).(speakerTurn)
