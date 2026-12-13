@@ -99,7 +99,7 @@ tool._meta["audio-wake/contract"] = <contract JSON>
 ## 4. 服务端配合（pi-panel）
 
 1. 为写操作工具声明契约（§2）：
-   - `set_switch`：preflight→list_switches（nameField=name, aliasFields=[alias]）；verify→get_switch，keyMap {name:name}，stateField=state，expect arg=on。
+   - `set_switch`：preflight→list_switches（nameField=alias——列表条目的 alias 即 set_switch 的 name 参数取值；aliasFields 为空）；verify→get_switch，keyMap {name:name}，stateField=state，expect arg=on。
    - `set_bluetooth_switch`：preflight→list_switches；verify→get_bluetooth_switch，keyMap 按实际参数（设备 ID）。
    - `set_switch_temporary`：同 set_switch（开启后延时关闭，回读期望为 on）。
 2. `get_switch` / `get_bluetooth_switch` 返回稳定结构：状态字段统一 `state`，取值 `"on"` / `"off"`（其他状态如 `"unknown"` 允许存在，验证时视为不匹配）。
