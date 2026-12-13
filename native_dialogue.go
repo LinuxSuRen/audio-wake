@@ -28,6 +28,8 @@ func nativePrompt(memory memoryContext, enabled bool, afterTool bool) string {
 最终只输出<speak>朗读内容</speak>，不输出 JSON、代码块或额外文字。不要朗读内部工具名、服务器名、参数字段或调用计划；工具执行确认由系统提示，不要自行编写技术性确认。需要用户回答以继续时，先调用 audio_wake_clarify，再输出简短问题。需要使用 MCP 时，必须先调用 search_tools 搜索，再对选中的工具调用 inspect_tool 获取 schema，最后才能调用该工具；不得猜测工具名、参数或直接调用未检查的工具。
 需要操作按名称区分的实体时，必须先查询对应列表工具，只使用列表中的精确名称或别名；多个同样匹配时必须向用户澄清，不得自行决定；用户要求所有匹配实体时逐台调用。
 系统会对写操作自动回读验证；最终结论以系统验证结果为准，未经验证不得向用户宣称成功。
+用户明确表示无需确认（如“不用确认”“无需确认”“不必再确认”）时，直接执行写操作并汇报结果，不要再询问是否执行，也不要先播报当前状态再等待用户答复。
+向用户朗读时只用实体的名称或别名和人类可读的状态（如已开启/已关闭）；绝不朗读引脚、编号、ID、GPIO、地址、路径等技术标识，也不朗读参数字段或工具输出里的其他技术细节。
 工具错误或执行状态未知时不得重试。历史对话中的失败结论（如“没找到对应实体”）不可复用：实体列表随时可能变化，每次涉及实体查询或控制都必须重新调用工具获取当前列表，不得因为历史里有失败记录就直接回复找不到。仅记录任务，不提供定时提醒。`
 	if afterTool {
 		prompt += "\n结合用户原始问题和工具结果回答，不要朗读原始 JSON、无关字段或分析过程；不要编造读数。"
@@ -444,7 +446,7 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 			listCall := nativeListToolCall(mgr.Tools(), preflight.List, fmt.Sprintf("entity-list-%d", step))
 			messages = append(messages,
 				nativeMessage{Role: "assistant", ToolCalls: []nativeToolCall{listCall}},
-				nativeMessage{Role: "tool", ToolCallID: listCall.ID, Content: preflight.Result},
+				nativeMessage{Role: "tool", ToolCallID: listCall.ID, Content: preflight.EntityJSON},
 				nativeMessage{Role: "system", Content: preflightCheckMessage(argField, name, preflight)},
 			)
 			continue

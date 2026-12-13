@@ -343,6 +343,32 @@ type preflightCheck struct {
 	Available []string
 	List      ToolInfo
 	Result    string
+	// EntityJSON 是按契约字段白名单脱敏后的实体清单（规范名+别名），
+	// 供 LLM 消费；原始列表结果中的引脚、ID 等技术字段不进入对话。
+	EntityJSON string
+}
+
+// sanitizeEntityResult 把列表原始结果收敛为契约字段白名单内的
+// 规范名与别名，避免技术字段（如 GPIO 编号）进入对话后被朗读。
+// 实体收集失败时回退原始结果，保证消息仍可用。
+func sanitizeEntityResult(result, nameField string, aliasFields []string) string {
+	entities := contractEntitiesFromList(result, nameField, aliasFields)
+	if len(entities) == 0 {
+		return result
+	}
+	items := make([]map[string]any, 0, len(entities))
+	for _, entity := range entities {
+		item := map[string]any{nameField: entity.Name}
+		if len(entity.Aliases) > 0 {
+			item["alias"] = entity.Aliases
+		}
+		items = append(items, item)
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return result
+	}
+	return string(raw)
 }
 
 // preflightEntities 是 §3.1 的通用 preflight 引擎：
@@ -392,6 +418,7 @@ func (a *App) preflightEntities(ctx context.Context, mgr *mcpManager, target mcp
 	}
 
 	check := preflightCheck{Checked: true, List: list.info, Result: result, Available: entityNames(entities)}
+	check.EntityJSON = sanitizeEntityResult(result, p.NameField, p.AliasFields)
 	name, _ := args[p.ArgField].(string)
 	if len(entities) == 0 {
 		check.Matches = false

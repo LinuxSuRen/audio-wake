@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -461,5 +462,51 @@ func TestCachedEntityNamesCapTotalRunes(t *testing.T) {
 	}
 	if total > 10 || len(names) == 0 {
 		t.Fatalf("names = %v (total %d runes), want capped non-empty candidates", names, total)
+	}
+}
+
+func TestSanitizeEntityResultStripsTechnicalFields(t *testing.T) {
+	raw := `{"switches":[{"name":"light-1","alias":"客厅灯","pin":2,"gpio":"GPIO2"},{"name":"light-2","alias":"卧室灯","pin":3}]}`
+	got := sanitizeEntityResult(raw, "name", []string{"alias"})
+	var items []map[string]any
+	if err := json.Unmarshal([]byte(got), &items); err != nil {
+		t.Fatalf("sanitizeEntityResult = %q, want valid JSON: %v", got, err)
+	}
+	if len(items) != 2 {
+		t.Fatalf("items = %d, want 2", len(items))
+	}
+	for _, item := range items {
+		if _, ok := item["name"]; !ok {
+			t.Fatalf("item missing name field: %v", item)
+		}
+		for key := range item {
+			if key == "pin" || key == "gpio" {
+				t.Fatalf("technical field %q leaked into sanitized result: %v", key, item)
+			}
+		}
+	}
+}
+
+func TestPreflightEntityJSONHidesTechnicalFields(t *testing.T) {
+	fix := newContractPanelManager(t, testToolContract("device.state"), "list", "read", "write")
+	binding, _ := fix.mgr.Lookup("panel__set_entity")
+	check, err := fix.app.preflightEntities(context.Background(), fix.mgr, binding, map[string]any{"name": "light-1", "on": true}, "打开客厅灯")
+	if err != nil {
+		t.Fatalf("preflight error: %v", err)
+	}
+	if !check.Checked || !check.Matches {
+		t.Fatalf("check = %+v, want matched", check)
+	}
+	if strings.Contains(check.EntityJSON, "pin") {
+		t.Fatalf("EntityJSON = %q, want technical fields removed", check.EntityJSON)
+	}
+}
+
+func TestPromptsForbidReconfirmAfterWaiverAndTechnicalTerms(t *testing.T) {
+	prompt := nativePrompt(memoryContext{}, false, false)
+	for _, want := range []string{"直接执行写操作", "绝不朗读引脚、编号、ID、GPIO"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("native prompt missing rule %q", want)
+		}
 	}
 }
