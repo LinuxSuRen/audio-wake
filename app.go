@@ -64,7 +64,8 @@ type App struct {
 	voicePrompts chan spokenMessage
 	intentLastAt time.Time
 	memory       *memoryStore
-	activeMCP    *mcpManager // 当前意图 worker 的 MCP 管理器，供 ASR 纠错读取实体缓存
+	activeMCP    *mcpManager  // 当前意图 worker 的 MCP 管理器，供 ASR 纠错读取实体缓存
+	trace        *traceWriter // 结构化 JSONL 日志，供导出与问题分析
 
 	skillsMu sync.RWMutex
 	skills   skillsCatalog
@@ -130,6 +131,8 @@ func (a *App) Start() error {
 	a.addLogLocked("info", "正在启动…")
 	a.mu.Unlock()
 	a.broadcast()
+	tracePath := a.initTraceLog()
+	a.log("info", "结构化日志文件："+tracePath)
 	a.reloadSkills()
 	if cfg.IntentEnabled() {
 		go a.runIntentWorker(intentCtx, cfg, intentJobs, intentDone)
@@ -160,6 +163,7 @@ func (a *App) Start() error {
 		if intentCancel != nil {
 			intentCancel()
 		}
+		a.closeTraceLog()
 		close(done)
 		a.broadcast()
 	}()
@@ -379,6 +383,7 @@ func (a *App) log(kind, text string) {
 	a.mu.Lock()
 	a.addLogLocked(kind, text)
 	a.mu.Unlock()
+	a.traceWrite(traceEntry{Time: time.Now().Format(time.RFC3339Nano), Kind: kind, Text: text})
 	a.broadcast()
 }
 
@@ -501,6 +506,7 @@ func (a *App) routes(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/mcp/refresh", a.handleMCPRefresh)
 	mux.HandleFunc("/api/mcp/recommendations", a.handleMCPRecommendations)
 	mux.HandleFunc("/api/logs/clear", a.handleClearLogs)
+	mux.HandleFunc("/api/trace", a.handleTrace)
 	mux.HandleFunc("/api/conversation/clear", a.handleClearConversation)
 	mux.HandleFunc("/api/quit", a.handleQuit)
 	mux.Handle("/", ui)
@@ -945,6 +951,30 @@ func (a *App) handleClearLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	a.ClearLogs()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// handleTrace 导出结构化追踪日志（JSONL 事件流），供问题分析使用。
+// GET /api/trace?limit=5000：返回 JSON 数组（旧→新，最多 limit 条）。
+func (a *App) handleTrace(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, errors.New("只支持 GET"))
+		return
+	}
+	limit := 5000
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			limit = parsed
+		}
+	}
+	a.mu.Lock()
+	trace := a.trace
+	a.mu.Unlock()
+	if trace == nil {
+		writeJSON(w, http.StatusOK, []traceEntry{})
+		return
+	}
+	writeJSON(w, http.StatusOK, traceRecent(trace.dir, limit))
 }
 
 func (a *App) handleClearConversation(w http.ResponseWriter, r *http.Request) {
