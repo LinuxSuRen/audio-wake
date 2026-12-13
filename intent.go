@@ -60,6 +60,8 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 	mgr := newMCPManager()
 	// 语音刷新会替换 mgr，退出时必须关闭当前管理器而不是最初那个。
 	defer func() { mgr.Close() }()
+	defer a.setActiveMCP(nil)
+	a.setActiveMCP(mgr)
 
 	// 后台重连状态：按逐渐延长的间隔补齐尚未连上的 MCP 服务器。
 	retryDelay := mcpRetryInitialDelay
@@ -236,6 +238,7 @@ func (a *App) runIntentWorker(ctx context.Context, cfg Config, jobs <-chan inten
 				old := mgr
 				mgr = next
 				a.setIntentTools(mgr.Tools())
+				a.setActiveMCP(mgr)
 				old.Close()
 				if len(report.Warnings) > 0 {
 					a.logFor(turnCtx, "info", "MCP 工具列表有警告，详情请查看记录")
@@ -577,14 +580,14 @@ func (a *App) callIntentTool(ctx context.Context, mgr *mcpManager, cfg Config, t
 		a.requestSpokenAnswer(ctx, "自动执行已关闭，操作没有执行。")
 		return
 	}
-	switchCheck, err := a.preflightSwitchName(ctx, mgr, b, args, "")
+	preflight, err := a.preflightEntities(ctx, mgr, b, args, "")
 	if err != nil {
 		a.finishIntentFor(ctx, display, argText, "", err)
 		return
 	}
-	if switchCheck.Checked && !switchCheck.Matches {
-		name, _ := args["name"].(string)
-		a.finishIntentFor(ctx, display, argText, "", fmt.Errorf("开关名称 %q 不在 %s 返回的设备列表中，操作未执行", name, switchCheck.List.Name))
+	if preflight.Checked && !preflight.Matches {
+		name, _ := args[b.contract.Preflight.ArgField].(string)
+		a.finishIntentFor(ctx, display, argText, "", fmt.Errorf("实体名称 %q 不在 %s 返回的列表中，操作未执行", name, preflight.List.Name))
 		return
 	}
 
@@ -603,6 +606,17 @@ func (a *App) callIntentTool(ctx context.Context, mgr *mcpManager, cfg Config, t
 	}
 	a.logFor(ctx, "tool", fmt.Sprintf("%s 执行完成：%s", display, clipText(out, 400)))
 	a.finishIntentFor(ctx, display, argText, clipText(out, 500), nil)
+	if verdict := a.verifyToolEffect(ctx, mgr, b, b.contract, args); verdict.Message != "" {
+		a.logFor(ctx, "tool", verdict.Message)
+		switch verdict.Status {
+		case verifyFailed:
+			a.requestSpokenAnswer(ctx, "操作未生效：系统回读验证失败，请人工检查。")
+			return
+		case verifyUnknown:
+			a.requestSpokenAnswer(ctx, "执行状态未确认：系统回读验证未成功，请人工检查。")
+			return
+		}
+	}
 	a.requestSpokenAnswer(ctx, "工具调用完成。")
 }
 

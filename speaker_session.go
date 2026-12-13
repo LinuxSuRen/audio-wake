@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"time"
 )
 
 type intentRequest struct {
@@ -77,6 +78,10 @@ func (a *App) logFor(ctx context.Context, kind, text string) {
 	entry.SpeakerID = turn.Speaker.ID
 	entry.SpeakerName = turn.Speaker.Name
 	a.mu.Unlock()
+	a.traceWrite(traceEntry{
+		Time: time.Now().Format(time.RFC3339Nano), Kind: kind, Text: text,
+		SpeakerID: turn.Speaker.ID, SpeakerName: turn.Speaker.Name, RequestID: turn.RequestID,
+	})
 	a.broadcast()
 }
 

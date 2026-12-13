@@ -20,7 +20,7 @@ var speakerTrainingSentences = []string{
 	"一二三四五六七八九十",
 	"我的声音就是最好的密码",
 	"请在明天上午八点提醒我开会",
-	"关闭所有摄像头",
+	"关闭所有的灯",
 }
 
 // speakerTrainingCommand 判断一句话是否请求进入声纹训练。

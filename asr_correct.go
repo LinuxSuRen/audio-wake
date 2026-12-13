@@ -33,7 +33,12 @@ func (a *App) correctSpeechText(ctx context.Context, client *llmClient, text str
 	if client == nil || trimmed == "" {
 		return text
 	}
-	corrected, err := client.correctTranscription(ctx, trimmed, a.recentSpeechContext(5))
+	context := a.recentSpeechContext(5)
+	// 追加实体缓存中的规范名与别名（§3.4），总长上限 200 字。
+	if entities := a.entityNameCandidates(200); len(entities) > 0 {
+		context = append(context, entities...)
+	}
+	corrected, err := client.correctTranscription(ctx, trimmed, context)
 	if err != nil {
 		return text
 	}
