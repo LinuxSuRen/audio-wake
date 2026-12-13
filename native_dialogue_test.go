@@ -586,3 +586,52 @@ func TestNativeDialogueRejectsMissingExplicitMemoryUpdate(t *testing.T) {
 		t.Fatal("missing error announcement")
 	}
 }
+
+// TestNativeDialogueRejectsStateClaimWithoutToolCall 回归：模型未调用任何工具
+// 却宣称“已关闭/回读确认正常”这类状态结论（复述历史或记忆）时，
+// 系统不得照念，必须要求重新调用工具，最终以失败提示收尾。
+func TestNativeDialogueRejectsStateClaimWithoutToolCall(t *testing.T) {
+	var requests atomic.Int32
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>卧室摄像头已经关闭了，回读确认状态正常。</speak>"}}]}`)
+	}))
+	defer model.Close()
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "read_state", InputSchema: map[string]any{"type": "object", "properties": map[string]any{"name": map[string]any{"type": "string"}}},
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"state":"off"}`}}}, nil, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	mcpHTTP := httptest.NewServer(handler)
+	defer mcpHTTP.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeLLM
+	cfg.LLMURL = model.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 2)
+	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "关闭卧室摄像头不用确认", &nativeDialogue{})
+
+	if got := app.state().Intent.LastResult; strings.Contains(got, "已经关闭") {
+		t.Fatalf("false confirmation spoken: %q", got)
+	}
+	message := <-app.voicePrompts
+	if strings.Contains(message.text, "已经关闭") || strings.Contains(message.text, "回读确认") {
+		t.Fatalf("spoken text repeats unverified claim: %q", message.text)
+	}
+	if requests.Load() < 2 {
+		t.Fatalf("model requests = %d, want a re-prompt without tool call", requests.Load())
+	}
+}

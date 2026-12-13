@@ -78,7 +78,7 @@ func (c *llmClient) decide(ctx context.Context, d *dialogue, tools []ToolInfo, a
 	prompt.WriteString(`action 是 "reply"、"ask" 或 "tool"。reply 回答用户，ask 主动询问缺失或含糊的信息，tool 调用一个工具。`)
 	prompt.WriteString("\nreply 和 ask 的内容放在 text；tool 填工具名并在 arguments 中填写参数。不要猜测实体名或其他必要参数。")
 	prompt.WriteString("\n需要操作按名称区分的实体时，必须先查询对应列表工具，只使用列表中的精确名称或别名；多个同样匹配时必须向用户澄清，不得自行决定；用户要求所有匹配实体时逐台调用。")
-	prompt.WriteString("\n系统会对写操作自动回读验证；最终结论以系统验证结果为准，未经验证不得向用户宣称成功。")
+	prompt.WriteString("\n系统会对写操作自动回读验证；最终结论以系统验证结果为准，未经验证不得向用户宣称成功。设备状态与执行结果只能来自本轮实际调用工具；历史对话、长期记忆和此前轮次的结论一律不可复用，即使本轮用户重复了相同指令，也必须重新查询或执行后再回答。未调用任何工具时不得宣称状态、不得说“已确认”或复述回读结论。")
 	prompt.WriteString("\n用户明确表示无需确认（如“不用确认”“无需确认”“不必再确认”）时，直接执行写操作并在 text 中汇报结果，不要再 ask 询问是否执行，也不要先播报当前状态再等待用户答复。")
 	prompt.WriteString("\ntext 中只用实体的名称或别名和人类可读的状态（如已开启/已关闭）；绝不朗读引脚、编号、ID、GPIO、地址、路径等技术标识，也不朗读参数字段或工具输出里的其他技术细节。")
 	prompt.WriteString("\n向用户列出多个候选时按固定顺序念出；用户用序号回答（例如“第一个”“第二个”“第3个”）时，按你列出候选的顺序选择对应实体，不要把序号当成实体名。")
@@ -200,6 +200,21 @@ func confirmationResponse(text string) int {
 	return 0
 }
 
+// claimsVerifiedState 判断回答是否在宣称设备状态或执行成功。
+// 用于拦截“本轮没有任何工具调用、却复述历史结论”的假确认：
+// 状态与执行结论只能来自本轮实际工具调用，不能来自上下文或记忆。
+func claimsVerifiedState(text string) bool {
+	for _, marker := range []string{
+		"已关闭", "已打开", "已开启", "已关掉", "已经关", "已经开",
+		"已执行", "执行成功", "操作成功", "回读确认", "状态正常", "状态已",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func explicitConfirmationWaiver(text string) bool {
 	text = strings.Join(strings.Fields(text), "")
 	for _, phrase := range []string{
@@ -266,6 +281,9 @@ func (a *App) continueDialogue(ctx context.Context, client *llmClient, mgr *mcpM
 	}
 	discovery := newToolDiscovery()
 	serverInstructions := mgr.ServerInstructions()
+	// executedTools 记录本轮真实工具调用次数；noToolRetries 限制纠正次数。
+	executedTools := 0
+	noToolRetries := 0
 	for step := 0; step < dialogueStepLimit(cfg); step++ {
 		a.mu.Lock()
 		a.intent.Phase = "thinking"
@@ -286,6 +304,19 @@ func (a *App) continueDialogue(ctx context.Context, client *llmClient, mgr *mcpM
 		}
 		switch decision.Action {
 		case "reply", "ask":
+			if decision.Action == "reply" && !afterTool && executedTools == 0 && claimsVerifiedState(decision.Text) {
+				noToolRetries++
+				if noToolRetries <= 1 {
+					d.add("assistant", decision.Text)
+					d.add("user", "本轮尚未调用任何工具，不能宣称执行结果或设备状态。状态与执行结论只能来自本轮实际工具调用；请先查询实体/状态并执行必要操作，再回答用户。")
+					continue
+				}
+				fallback := "我还没有实际确认设备状态，这次没有执行操作，请再说一次。"
+				a.logFor(ctx, "intent", fallback)
+				a.finishIntentFor(ctx, "", "", fallback, nil)
+				a.requestSpokenAnswer(ctx, fallback)
+				return
+			}
 			d.add("assistant", decision.Text)
 			if decision.Action == "reply" {
 				d.confirmationWaived = false
@@ -367,6 +398,7 @@ func (a *App) continueDialogue(ctx context.Context, client *llmClient, mgr *mcpM
 			if !a.recordDialogueToolResult(ctx, mgr, d, decision.Tool, decision.Arguments) {
 				return
 			}
+			executedTools++
 			afterTool = true
 		}
 	}

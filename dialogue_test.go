@@ -605,3 +605,53 @@ func dialogueTestContract() map[string]any {
 		},
 	}
 }
+
+// TestDialogueRejectsStateClaimWithoutToolCall 回归：JSON 决策路径下，
+// 模型未调用工具却宣称状态时，系统必须要求重新执行，不能照念历史结论。
+func TestDialogueRejectsStateClaimWithoutToolCall(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "read_state", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"state":"off"}`}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+
+	var requests atomic.Int32
+	llmHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{
+				"content": `{"action":"reply","text":"卧室摄像头已关闭了，回读确认状态正常。"}`,
+			}}},
+		})
+	}))
+	defer llmHTTP.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeLLM
+	cfg.LLMURL = llmHTTP.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 2)
+	app.runIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "关闭卧室摄像头不用确认", &dialogue{})
+
+	if got := app.state().Intent.LastResult; strings.Contains(got, "已关闭") {
+		t.Fatalf("false confirmation spoken: %q", got)
+	}
+	message := <-app.voicePrompts
+	if strings.Contains(message.text, "已关闭") || strings.Contains(message.text, "回读确认") {
+		t.Fatalf("spoken text repeats unverified claim: %q", message.text)
+	}
+	if requests.Load() < 2 {
+		t.Fatalf("model requests = %d, want a re-prompt without tool call", requests.Load())
+	}
+}
