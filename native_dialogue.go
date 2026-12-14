@@ -354,6 +354,15 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 		}
 		response, err := client.nativeChat(ctx, messages, tools)
 		if err != nil {
+			var unknown *unknownNativeToolError
+			if errors.As(err, &unknown) {
+				// 模型跳过了搜索/检查直接调用工具：给一次纠正机会，不中断整轮。
+				messages = append(messages, nativeMessage{
+					Role:    "user",
+					Content: fmt.Sprintf("工具 %q 尚未检查或不存在。请先调用 search_tools 搜索确认它，再用 inspect_tool 获取输入参数 schema，检查通过后再调用；不要跳过搜索和检查直接调用未检查的工具。", unknown.name),
+				})
+				continue
+			}
 			a.finishIntentFor(ctx, "", "", "", err)
 			return
 		}
