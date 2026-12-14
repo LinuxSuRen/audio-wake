@@ -32,18 +32,18 @@ func newCorrectorTestClient(t *testing.T, handler http.HandlerFunc) (*llmClient,
 
 func TestCorrectTranscriptionFixesHomophoneWithContext(t *testing.T) {
 	client, bodies := newCorrectorTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"text\":\"打开摄像头\"}"}}]}`)
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"text\":\"打开客厅灯\"}"}}]}`)
 	})
-	got, err := client.correctTranscription(context.Background(), "打开市向头", []string{"打开摄像头左边的灯", "关闭走廊灯"})
+	got, err := client.correctTranscription(context.Background(), "打开客厅的灯", []string{"打开客厅左边的灯", "关闭走廊灯"})
 	if err != nil {
 		t.Fatalf("correctTranscription error: %v", err)
 	}
-	if got != "打开摄像头" {
-		t.Fatalf("corrected = %q, want 打开摄像头", got)
+	if got != "打开客厅灯" {
+		t.Fatalf("corrected = %q, want 打开客厅灯", got)
 	}
 	if len(*bodies) == 1 {
 		body := (*bodies)[0]
-		for _, want := range []string{"打开摄像头左边的灯", "识别结果：打开市向头"} {
+		for _, want := range []string{"打开客厅左边的灯", "识别结果：打开客厅的灯"} {
 			if !strings.Contains(body, want) {
 				t.Fatalf("request missing %q: %s", want, body)
 			}
@@ -56,7 +56,7 @@ func TestCorrectSpeechTextFallsBackOnError(t *testing.T) {
 		http.Error(w, "boom", http.StatusInternalServerError)
 	})
 	app := newApp(defaultConfig(), "")
-	if got := app.correctSpeechText(context.Background(), client, "打开市向头"); got != "打开市向头" {
+	if got := app.correctSpeechText(context.Background(), client, "打开客厅的灯"); got != "打开客厅的灯" {
 		t.Fatalf("correctSpeechText = %q, want original on error", got)
 	}
 }
@@ -64,8 +64,8 @@ func TestCorrectSpeechTextFallsBackOnError(t *testing.T) {
 func TestCorrectSpeechTextIgnoresEmptyAndRunawayOutput(t *testing.T) {
 	app := newApp(defaultConfig(), "")
 	for _, tc := range []struct{ reply, input, want string }{
-		{`{"text":""}`, "打开市向头", "打开市向头"},
-		{`{"text":"好的，我来帮您打开摄像头，请稍等片刻。"}`, "打开市向头", "打开市向头"},
+		{`{"text":""}`, "打开客厅的灯", "打开客厅的灯"},
+		{`{"text":"好的，我来帮您打开客厅灯，请稍等片刻。"}`, "打开客厅的灯", "打开客厅的灯"},
 	} {
 		client, _ := newCorrectorTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
 			fmt.Fprintf(w, `{"choices":[{"message":{"content":%s}}]}`, strings.ReplaceAll(tc.reply, `"`, `\"`))
@@ -78,7 +78,7 @@ func TestCorrectSpeechTextIgnoresEmptyAndRunawayOutput(t *testing.T) {
 
 func TestCorrectSpeechTextSkipsWithoutClient(t *testing.T) {
 	app := newApp(defaultConfig(), "")
-	if got := app.correctSpeechText(context.Background(), nil, "打开市向头"); got != "打开市向头" {
+	if got := app.correctSpeechText(context.Background(), nil, "打开客厅的灯"); got != "打开客厅的灯" {
 		t.Fatalf("correctSpeechText without client = %q, want original", got)
 	}
 }

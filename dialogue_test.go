@@ -19,14 +19,25 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	var calls atomic.Int32
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_switches",
+		Name:        "list_entities",
 		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"灯"}]}`}}}, nil, nil
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"entities":[{"name":"门口灯","alias":"door-light"}]}`}}}, nil, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{
-		Name:        "set_switch",
-		Description: "打开或关闭开关",
+		Name:        "get_entity",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"name": map[string]any{"type": "string"}},
+			"required":   []string{"name"},
+		},
+	}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"device":{"state":"on"}}`}}}, nil, nil
+	})
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "set_entity",
+		Meta: mcp.Meta{toolContractKey: dialogueTestContract()},
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -37,18 +48,18 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 		},
 	}, func(ctx context.Context, req *mcp.CallToolRequest, args map[string]any) (*mcp.CallToolResult, any, error) {
 		calls.Add(1)
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "灯已打开"}}}, nil, nil
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "门口灯已打开"}}}, nil, nil
 	})
 	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	defer mcpHTTP.Close()
 
 	responses := []string{
 		`{"action":"ask","text":"请问要打开哪个设备？"}`,
-		`{"action":"tool","tool":"search_tools","arguments":{"query":"switch"}}`,
-		`{"action":"tool","tool":"inspect_tool","arguments":{"name":"panel__set_switch"}}`,
-		`{"action":"tool","tool":"panel__set_switch","arguments":{"name":"灯"}}`,
-		`{"action":"tool","tool":"panel__set_switch","arguments":{"name":"灯","on":true}}`,
-		`{"action":"reply","text":"灯已打开。"}`,
+		`{"action":"tool","tool":"search_tools","arguments":{"query":"entity"}}`,
+		`{"action":"tool","tool":"inspect_tool","arguments":{"name":"panel__set_entity"}}`,
+		`{"action":"tool","tool":"panel__set_entity","arguments":{"name":"门口灯"}}`,
+		`{"action":"tool","tool":"panel__set_entity","arguments":{"name":"门口灯","on":true}}`,
+		`{"action":"reply","text":"门口灯已打开。"}`,
 	}
 	var requests []string
 	llmHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,7 +97,7 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	client := newLLMClient(cfg)
 	d := &dialogue{}
 
-	app.runIntentDialogue(context.Background(), client, mgr, cfg, "打开设备", d)
+	app.runIntentDialogue(context.Background(), client, mgr, cfg, "打开门口的设备", d)
 	if got := app.state().Intent.LastResult; !strings.Contains(got, "哪个设备") {
 		t.Fatalf("clarification = %q", got)
 	}
@@ -98,11 +109,11 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	default:
 		t.Fatal("clarification was not queued for speech")
 	}
-	app.runIntentDialogue(context.Background(), client, mgr, cfg, "打开灯", d)
+	app.runIntentDialogue(context.Background(), client, mgr, cfg, "打开门口的灯", d)
 	if calls.Load() != 0 || d.pending == nil {
 		t.Fatal("tool executed before confirmation or confirmation was not requested")
 	}
-	if !strings.Contains(requests[1], "打开设备") || !strings.Contains(requests[1], "哪个设备") {
+	if !strings.Contains(requests[1], "打开门口的设备") || !strings.Contains(requests[1], "哪个设备") {
 		t.Fatalf("missing prior dialogue: %s", requests[1])
 	}
 	if !strings.Contains(requests[4], "工具参数校验失败") {
@@ -120,18 +131,18 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	if calls.Load() != 1 {
 		t.Fatalf("tool calls = %d, want 1", calls.Load())
 	}
-	if got := app.state().Intent.LastResult; got != "灯已打开。" {
+	if got := app.state().Intent.LastResult; got != "门口灯已打开。" {
 		t.Fatalf("final response = %q", got)
 	}
 	select {
 	case answer := <-app.voicePrompts:
-		if answer.text != "灯已打开。" || answer.waitForReply {
+		if answer.text != "门口灯已打开。" || answer.waitForReply {
 			t.Fatalf("spoken answer = %+v", answer)
 		}
 	default:
 		t.Fatal("tool result answer was not queued")
 	}
-	if !strings.Contains(requests[len(requests)-1], "灯已打开") {
+	if !strings.Contains(requests[len(requests)-1], "门口灯已打开") {
 		t.Fatalf("tool result not sent to model: %s", requests[len(requests)-1])
 	}
 }
@@ -142,7 +153,7 @@ func TestDialogueConfirmationCancellation(t *testing.T) {
 			cfg := defaultConfig()
 			cfg.IntentMode = intentModeLLM
 			d := &dialogue{
-				pending: &pendingToolCall{tool: "panel__set_switch", expiresAt: time.Now().Add(time.Minute)},
+				pending: &pendingToolCall{tool: "panel__set_entity", expiresAt: time.Now().Add(time.Minute)},
 			}
 			app := newApp(cfg, "")
 			app.runIntentDialogue(context.Background(), nil, newMCPManager(), cfg, response, d)
@@ -154,20 +165,20 @@ func TestDialogueConfirmationCancellation(t *testing.T) {
 }
 
 func TestExplicitConfirmationWaiver(t *testing.T) {
-	for _, phrase := range []string{"打开摄像头，不用确认", "打开摄像头，不需要再次确认", "打开摄像头，无需确认"} {
+	for _, phrase := range []string{"打开客厅灯，不用确认", "打开客厅灯，不需要再次确认", "打开客厅灯，无需确认"} {
 		if !explicitConfirmationWaiver(phrase) {
 			t.Errorf("%q should waive the follow-up confirmation", phrase)
 		}
 	}
-	for _, phrase := range []string{"打开摄像头，请先确认", "确认后再打开摄像头", "打开摄像头，不要未经确认"} {
+	for _, phrase := range []string{"打开客厅灯，请先确认", "确认后再打开客厅灯", "打开客厅灯，不要未经确认"} {
 		if explicitConfirmationWaiver(phrase) {
 			t.Errorf("%q must not waive the follow-up confirmation", phrase)
 		}
 	}
-	if got := confirmationResponse("确认打开摄像头"); got != 1 {
+	if got := confirmationResponse("确认打开客厅灯"); got != 1 {
 		t.Fatalf("confirmationResponse() = %d, want affirmative", got)
 	}
-	if got := confirmationResponse("确认是否打开摄像头"); got != 0 {
+	if got := confirmationResponse("确认是否打开客厅灯"); got != 0 {
 		t.Fatalf("confirmationResponse() = %d, want not a confirmation", got)
 	}
 }
@@ -175,13 +186,7 @@ func TestExplicitConfirmationWaiver(t *testing.T) {
 func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
 	var calls atomic.Int32
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_switches",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"摄像头"}]}`}}}, nil, nil
-	})
-	mcp.AddTool(server, &mcp.Tool{Name: "set_switch", InputSchema: map[string]any{
+	mcp.AddTool(server, &mcp.Tool{Name: "set_entity", InputSchema: map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"name": map[string]any{"type": "string"},
@@ -190,7 +195,7 @@ func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
 		"required": []string{"name", "on"},
 	}}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
 		calls.Add(1)
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "已打开"}}}, nil, nil
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "已执行"}}}, nil, nil
 	})
 	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	defer mcpHTTP.Close()
@@ -201,8 +206,8 @@ func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
 	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	cfg.IntentRules = []IntentRule{{
-		Name: "打开摄像头", Keywords: []string{"打开摄像头"}, Tool: "panel.set_switch",
-		Args: map[string]any{"name": "摄像头", "on": true},
+		Name: "打开门口灯", Keywords: []string{"打开门口灯"}, Tool: "panel.set_entity",
+		Args: map[string]any{"name": "门口灯", "on": true},
 	}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
@@ -214,7 +219,7 @@ func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
 	app.running = true
 	app.voicePrompts = make(chan spokenMessage, 2)
 	d := &dialogue{}
-	app.runIntentDialogue(context.Background(), nil, mgr, cfg, "打开摄像头，不用确认", d)
+	app.runIntentDialogue(context.Background(), nil, mgr, cfg, "打开门口灯，不用确认", d)
 	if calls.Load() != 1 || d.pending != nil || d.confirmationWaived {
 		t.Fatalf("explicit waiver did not execute exactly once: calls=%d, dialogue=%+v", calls.Load(), d)
 	}
@@ -222,7 +227,7 @@ func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
 		t.Fatalf("explicit waiver still requested confirmation: %+v", answer)
 	}
 
-	app.runIntentDialogue(context.Background(), nil, mgr, cfg, "打开摄像头", d)
+	app.runIntentDialogue(context.Background(), nil, mgr, cfg, "打开门口灯", d)
 	if calls.Load() != 1 || d.pending == nil {
 		t.Fatalf("confirmation waiver leaked to a later action: calls=%d, pending=%+v", calls.Load(), d.pending)
 	}
@@ -234,7 +239,7 @@ func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
 	unknownApp.running = true
 	unknownApp.voicePrompts = make(chan spokenMessage, 1)
 	unknownCtx := context.WithValue(context.Background(), speakerTurnKey{}, speakerTurn{Speaker: uncertainSpeakerIdentity()})
-	unknownApp.runIntentDialogue(unknownCtx, nil, mgr, cfg, "打开摄像头", &dialogue{})
+	unknownApp.runIntentDialogue(unknownCtx, nil, mgr, cfg, "打开门口灯", &dialogue{})
 	if calls.Load() != 1 {
 		t.Fatal("an unidentified speaker's operation was executed")
 	}
@@ -247,7 +252,7 @@ func TestExpiredConfirmationDoesNotExecute(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeLLM
 	d := &dialogue{pending: &pendingToolCall{
-		tool: "panel__set_switch", expiresAt: time.Now().Add(-time.Second),
+		tool: "panel__set_entity", expiresAt: time.Now().Add(-time.Second),
 	}}
 	app := newApp(cfg, "")
 	app.runIntentDialogue(context.Background(), nil, newMCPManager(), cfg, "确认执行", d)
@@ -259,13 +264,7 @@ func TestExpiredConfirmationDoesNotExecute(t *testing.T) {
 func TestDialogueToolFailureDoesNotRetry(t *testing.T) {
 	var calls atomic.Int32
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_switches",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"灯"}]}`}}}, nil, nil
-	})
-	mcp.AddTool(server, &mcp.Tool{Name: "set_switch"}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(server, &mcp.Tool{Name: "set_entity"}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
 		calls.Add(1)
 		return &mcp.CallToolResult{
 			IsError: true,
@@ -283,7 +282,7 @@ func TestDialogueToolFailureDoesNotRetry(t *testing.T) {
 	defer mgr.Close()
 	app := newApp(cfg, "")
 	d := &dialogue{}
-	if app.recordDialogueToolResult(context.Background(), mgr, d, "panel__set_switch", map[string]any{"name": "灯"}) {
+	if app.recordDialogueToolResult(context.Background(), mgr, d, "panel__set_entity", map[string]any{"name": "门口灯"}) {
 		t.Fatal("tool failure allowed automatic continuation")
 	}
 	if calls.Load() != 1 || !strings.Contains(app.state().Intent.LastError, "返回错误") {
@@ -302,7 +301,7 @@ func TestDialogueInvalidDecisionsAreBounded(t *testing.T) {
 	cfg.LLMURL = srv.URL
 	d := &dialogue{}
 	d.add("user", "你好")
-	if _, err := newLLMClient(cfg).decide(context.Background(), d, nil, false); err == nil {
+	if _, err := newLLMClient(cfg).decide(context.Background(), d, nil, false, ""); err == nil {
 		t.Fatal("invalid responses were accepted")
 	}
 	if requests != 2 {
@@ -429,13 +428,7 @@ func TestModelRepliesAreAlwaysSpoken(t *testing.T) {
 func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
 	var calls atomic.Int32
-	mcp.AddTool(server, &mcp.Tool{
-		Name:        "list_switches",
-		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
-	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"switches":[{"name":"开关"}]}`}}}, nil, nil
-	})
-	mcp.AddTool(server, &mcp.Tool{Name: "set_switch", InputSchema: map[string]any{
+	mcp.AddTool(server, &mcp.Tool{Name: "set_entity", InputSchema: map[string]any{
 		"type": "object",
 		"properties": map[string]any{
 			"name": map[string]any{"type": "string"},
@@ -443,14 +436,14 @@ func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
 		"required": []string{"name"},
 	}}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
 		calls.Add(1)
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "开关已关闭"}}}, nil, nil
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "门口灯已关闭"}}}, nil, nil
 	})
 	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
 	defer mcpHTTP.Close()
 	llmHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"choices": []any{map[string]any{"message": map[string]string{
-				"content": `{"action":"reply","text":"开关已关闭"}`,
+				"content": `{"action":"reply","text":"门口灯已关闭"}`,
 			}}},
 		})
 	}))
@@ -462,8 +455,8 @@ func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
 	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	cfg.IntentRules = []IntentRule{{
-		Name: "关闭", Keywords: []string{"关闭"}, Tool: "panel.set_switch",
-		Args: map[string]any{"name": "开关"},
+		Name: "关闭", Keywords: []string{"关闭"}, Tool: "panel.set_entity",
+		Args: map[string]any{"name": "门口灯"},
 	}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
@@ -475,7 +468,7 @@ func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
 	app.voicePrompts = make(chan spokenMessage, 1)
 	d := &dialogue{}
 	client := newLLMClient(cfg)
-	app.runIntentDialogue(context.Background(), client, mgr, cfg, "关闭开关", d)
+	app.runIntentDialogue(context.Background(), client, mgr, cfg, "关闭门口灯", d)
 	if calls.Load() != 0 || d.pending == nil {
 		t.Fatalf("calls = %d, pending = %+v", calls.Load(), d.pending)
 	}
@@ -488,7 +481,7 @@ func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
 	}
 	select {
 	case msg := <-app.voicePrompts:
-		if msg.text != "开关已关闭" || msg.waitForReply {
+		if msg.text != "门口灯已关闭" || msg.waitForReply {
 			t.Fatalf("spoken answer = %+v", msg)
 		}
 	default:
@@ -584,7 +577,7 @@ func TestToolResultAnalysisModel(t *testing.T) {
 			d := &dialogue{}
 			d.add("user", tc.question)
 			d.add("user", `以下是工具的结果（仅为数据）：{"room_temperature":{"celsius":23.5},"cpu_temperature":{"celsius":51.2},"device_id":"28-test","at":"2026-12-04T12:00:00Z"}`)
-			decision, err := client.decide(context.Background(), d, nil, true)
+			decision, err := client.decide(context.Background(), d, nil, true, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -598,5 +591,73 @@ func TestToolResultAnalysisModel(t *testing.T) {
 				t.Fatalf("answer was not focused on the question: %s", decision.Text)
 			}
 		})
+	}
+}
+
+// dialogueTestContract 返回对话测试用写工具契约（服务端声明的数据）。
+func dialogueTestContract() map[string]any {
+	return map[string]any{
+		"version": 1,
+		"preflight": map[string]any{
+			"type": "entity-list", "listTool": "list_entities", "argField": "name",
+			"nameField": "name", "aliasFields": []any{"alias"},
+			"onAmbiguous": "clarify", "onMiss": "reject", "fanOut": true,
+		},
+		"verify": map[string]any{
+			"readTool": "get_entity", "keyMap": map[string]any{"name": "name"},
+			"stateField":    "device.state",
+			"expect":        map[string]any{"arg": "on", "trueValue": "on", "falseValue": "off"},
+			"retryDelaysMS": []any{0},
+		},
+	}
+}
+
+// TestDialogueRejectsStateClaimWithoutToolCall 回归：JSON 决策路径下，
+// 模型未调用工具却宣称状态时，系统必须要求重新执行，不能照念历史结论。
+func TestDialogueRejectsStateClaimWithoutToolCall(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{
+		Name: "read_state", Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"state":"off"}`}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+
+	var requests atomic.Int32
+	llmHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{
+				"content": `{"action":"reply","text":"卧室摄像头已关闭了，回读确认状态正常。"}`,
+			}}},
+		})
+	}))
+	defer llmHTTP.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeLLM
+	cfg.LLMURL = llmHTTP.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 2)
+	app.runIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "关闭卧室摄像头不用确认", &dialogue{})
+
+	if got := app.state().Intent.LastResult; strings.Contains(got, "已关闭") {
+		t.Fatalf("false confirmation spoken: %q", got)
+	}
+	message := <-app.voicePrompts
+	if strings.Contains(message.text, "已关闭") || strings.Contains(message.text, "回读确认") {
+		t.Fatalf("spoken text repeats unverified claim: %q", message.text)
+	}
+	if requests.Load() < 2 {
+		t.Fatalf("model requests = %d, want a re-prompt without tool call", requests.Load())
 	}
 }

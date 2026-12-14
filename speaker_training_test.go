@@ -12,7 +12,7 @@ func TestSpeakerTrainingCommandPhrases(t *testing.T) {
 		"开始声纹训练。":  true,
 		"帮我训练一下声纹": true,
 		"录入声纹":     true,
-		"打开摄像头":    false,
+		"打开门口灯":    false,
 		"声纹":       false,
 		"":         false,
 	} {

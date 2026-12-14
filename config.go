@@ -309,7 +309,7 @@ func (c *Config) normalize() {
 	c.SpeakerModel = strings.TrimSpace(c.SpeakerModel)
 	c.SkillsDir = strings.TrimSpace(c.SkillsDir)
 
-	// 旧版只有 llmEnabled 开关：开启时迁移到「规则优先，大模型兜底」，
+	// 旧版只有 llmEnabled 字段：开启时迁移到「规则优先，大模型兜底」，
 	// 关闭或没有这个字段时保持关闭，避免新装用户无意中请求模型服务。
 	if c.IntentMode == "" {
 		c.IntentMode = defaultIntentMode
