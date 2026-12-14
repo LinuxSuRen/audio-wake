@@ -349,7 +349,7 @@ func (a *App) continueDialogue(ctx context.Context, client *llmClient, mgr *mcpM
 				afterTool = true
 				continue
 			}
-			if !binding.info.ReadOnly {
+			if !binding.info.ReadOnly && cfg.ConfirmSamePerson {
 				if d.confirmationWaived {
 					d.confirmationWaived = false
 					a.logFor(ctx, "intent", "用户明确要求无需二次确认，继续执行本次操作")

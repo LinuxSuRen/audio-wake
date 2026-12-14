@@ -122,9 +122,10 @@ type Config struct {
 	LLMContextTokens int    `json:"llmContextTokens"`
 	MemoryEnabled    bool   `json:"memoryEnabled"`
 	SpeakerEnabled   bool   `json:"speakerEnabled"`
-	// ConfirmSamePerson requires a spoken confirmation to come from the same
-	// speaker that issued the request. Disabled by default; when off any
-	// speaker may confirm (or the owner check is skipped entirely).
+	// ConfirmSamePerson requires a spoken confirmation before running a
+	// non-read-only tool, and that confirmation must come from the speaker that
+	// issued the request. Disabled by default; when off such tools run directly
+	// without asking for confirmation.
 	ConfirmSamePerson     bool    `json:"confirmSamePerson"`
 	SpeakerModel          string  `json:"speakerModel"`
 	SpeakerMatchThreshold float64 `json:"speakerMatchThreshold"`

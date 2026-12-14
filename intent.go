@@ -494,7 +494,7 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 	if client != nil && cfg.IntentUsesLLM() && cfg.MCPAutoRun {
 		d.addQuestion(text)
 	}
-	if binding, ok := mgr.Lookup(tool); ok && cfg.MCPAutoRun && !binding.info.ReadOnly {
+	if binding, ok := mgr.Lookup(tool); ok && cfg.MCPAutoRun && cfg.ConfirmSamePerson && !binding.info.ReadOnly {
 		if d.confirmationWaived {
 			d.confirmationWaived = false
 			a.logFor(ctx, "intent", "用户明确要求无需二次确认，继续执行本次操作")

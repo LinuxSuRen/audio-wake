@@ -72,6 +72,8 @@ func TestDialogueClarificationValidationAndConfirmation(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeLLM
 	cfg.LLMURL = llmHTTP.URL
+	// 验证确认流程本身，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
@@ -195,6 +197,8 @@ func TestRuleDialogueExplicitConfirmationWaiverAppliesOnlyOnce(t *testing.T) {
 
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeRules
+	// 验证确认流程本身，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	cfg.IntentRules = []IntentRule{{
 		Name: "打开摄像头", Keywords: []string{"打开摄像头"}, Tool: "panel.set_switch",
@@ -454,6 +458,8 @@ func TestHybridRuleConfirmationAndSpokenResult(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeHybrid
 	cfg.LLMURL = llmHTTP.URL
+	// 验证确认流程本身，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	cfg.IntentRules = []IntentRule{{
 		Name: "关闭", Keywords: []string{"关闭"}, Tool: "panel.set_switch",

@@ -220,7 +220,7 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 				}
 			}
 			call.Function.Arguments = string(raw)
-			if !binding.info.ReadOnly && !d.confirmationWaived {
+			if !binding.info.ReadOnly && cfg.ConfirmSamePerson && !d.confirmationWaived {
 				if !confirmationOwnerKnown(ctx, cfg) {
 					a.rejectUnownedConfirmation(ctx)
 					return
@@ -438,7 +438,10 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 		call.Function.Arguments = string(arguments)
 		response.ToolCalls[0] = call
 		if !binding.info.ReadOnly {
-			if d.confirmationWaived {
+			if !cfg.ConfirmSamePerson {
+				// 关闭“需同一人确认”时，非只读工具直接执行，不再要求语音确认。
+				d.confirmationWaived = false
+			} else if d.confirmationWaived {
 				d.confirmationWaived = false
 				a.logFor(ctx, "intent", "用户明确要求无需二次确认，继续执行本次操作")
 			} else {

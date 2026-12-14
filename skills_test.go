@@ -312,6 +312,8 @@ func runSkillSwitchScenario(t *testing.T, ctx context.Context) (*nativeDialogue,
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeLLM
 	cfg.LLMURL = model.URL
+	// 验证确认与声纹归属不能被 Skill 绕过，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.SkillsEnabled = true
 	cfg.SkillsDir = root
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}

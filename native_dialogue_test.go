@@ -88,6 +88,8 @@ func TestNativeDialogueConfirmsNonReadOnlyTool(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeLLM
 	cfg.LLMURL = model.URL
+	// 验证确认流程本身，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
@@ -140,6 +142,8 @@ func TestNativeDialogueExplicitConfirmationWaiverAppliesOnlyToCurrentAction(t *t
 
 	cfg := defaultConfig()
 	cfg.IntentMode, cfg.LLMURL = intentModeLLM, model.URL
+	// 验证确认流程本身，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
@@ -505,6 +509,8 @@ func TestMemoryToolConfirmationDoesNotSpeakTechnicalDetails(t *testing.T) {
 			cfg := defaultConfig()
 			cfg.IntentMode = intentModeLLM
 			cfg.LLMURL = model.URL
+			// 验证确认流程本身，需显式开启“同一人确认”。
+			cfg.ConfirmSamePerson = true
 			cfg.MCPServers = []MCPServerConfig{{Name: "memory", URL: mcpHTTP.URL}}
 			if mode == "native-rule" {
 				cfg.IntentMode = intentModeHybrid
