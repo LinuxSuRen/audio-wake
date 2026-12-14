@@ -43,6 +43,16 @@ func (c nativeToolCall) toolName() string {
 	return c.Function.Name
 }
 
+// unknownNativeToolError 表示模型返回了一个尚未通过 search_tools/inspect_tool
+// 检查的工具调用。调用方捕获后给模型一次纠正机会，而不是整轮失败。
+type unknownNativeToolError struct {
+	name string
+}
+
+func (e *unknownNativeToolError) Error() string {
+	return fmt.Sprintf("模型选择了不存在的工具 %s", e.name)
+}
+
 type nativeMessage struct {
 	Role            string           `json:"role"`
 	Content         string           `json:"content"`
@@ -119,10 +129,12 @@ func (c *llmClient) nativeChat(ctx context.Context, messages []nativeMessage, to
 		return nativeMessage{}, fmt.Errorf("上下文预算没有剩余输出空间")
 	}
 	request := buildRequest(compacted, outputTokens)
+	c.applyProviderDefaults(request)
 	out, err := c.doNativeChat(ctx, request)
 	if isUnsupportedLLMRequest(err) {
 		delete(request, "chat_template_kwargs")
 		delete(request, "parallel_tool_calls")
+		delete(request, "thinking")
 		out, err = c.doNativeChat(ctx, request)
 	}
 	if err == nil && len(out.ToolCalls) == 1 {
@@ -134,7 +146,7 @@ func (c *llmClient) nativeChat(ctx context.Context, messages []nativeMessage, to
 		}
 		original, ok := names[call.Function.Name]
 		if !ok {
-			return nativeMessage{}, fmt.Errorf("模型选择了不存在的工具 %s", call.Function.Name)
+			return nativeMessage{}, &unknownNativeToolError{name: call.Function.Name}
 		}
 		call.Original = original
 	}

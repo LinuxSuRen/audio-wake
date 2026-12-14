@@ -113,15 +113,20 @@ type Config struct {
 	IntentMode  string       `json:"intentMode"`
 	IntentRules []IntentRule `json:"intentRules"`
 
-	LLMURL                string  `json:"llmUrl"`
-	LLMModel              string  `json:"llmModel"`
-	LLMAPIKey             string  `json:"llmApiKey"`
-	LLMTimeoutMS          int     `json:"llmTimeoutMs"`
-	LLMMaxTools           int     `json:"llmMaxTools"`
-	LLMMaxSteps           int     `json:"llmMaxSteps"`
-	LLMContextTokens      int     `json:"llmContextTokens"`
-	MemoryEnabled         bool    `json:"memoryEnabled"`
-	SpeakerEnabled        bool    `json:"speakerEnabled"`
+	LLMURL           string `json:"llmUrl"`
+	LLMModel         string `json:"llmModel"`
+	LLMAPIKey        string `json:"llmApiKey"`
+	LLMTimeoutMS     int    `json:"llmTimeoutMs"`
+	LLMMaxTools      int    `json:"llmMaxTools"`
+	LLMMaxSteps      int    `json:"llmMaxSteps"`
+	LLMContextTokens int    `json:"llmContextTokens"`
+	MemoryEnabled    bool   `json:"memoryEnabled"`
+	SpeakerEnabled   bool   `json:"speakerEnabled"`
+	// ConfirmSamePerson requires a spoken confirmation before running a
+	// non-read-only tool, and that confirmation must come from the speaker that
+	// issued the request. Disabled by default; when off such tools run directly
+	// without asking for confirmation.
+	ConfirmSamePerson     bool    `json:"confirmSamePerson"`
 	SpeakerModel          string  `json:"speakerModel"`
 	SpeakerMatchThreshold float64 `json:"speakerMatchThreshold"`
 	SpeakerNewThreshold   float64 `json:"speakerNewThreshold"`
@@ -229,6 +234,7 @@ func defaultConfig() Config {
 		LLMMaxSteps:            60,
 		LLMContextTokens:       8192,
 		SpeakerEnabled:         true,
+		ConfirmSamePerson:      false,
 		SpeakerModel:           "",
 		SpeakerMatchThreshold:  0.70,
 		SpeakerNewThreshold:    0.40,

@@ -55,6 +55,7 @@ const llmProviders = [
   { id: "zhipu", label: "智谱 AI", url: "https://open.bigmodel.cn/api/paas/v4" },
   { id: "moonshot", label: "月之暗面（Kimi）", url: "https://api.moonshot.cn/v1" },
   { id: "siliconflow", label: "硅基流动", url: "https://api.siliconflow.cn/v1" },
+  { id: "volcengine", label: "火山引擎（火山方舟）", url: "https://ark.cn-beijing.volces.com/api/v3" },
   { id: "openai", label: "OpenAI", url: "https://api.openai.com/v1" },
 ];
 const defaultLLMURL = "http://127.0.0.1:8080";

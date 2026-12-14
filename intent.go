@@ -320,7 +320,25 @@ func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) mcpRe
 	} else {
 		a.log("info", fmt.Sprintf("语义理解已就绪：%d 个 MCP 工具", len(tools)))
 	}
+	a.logRemoteSkills(mgr, cfg)
 	return rep
+}
+
+// logRemoteSkills 记录 MCP 服务器按需提供的远程 Skill，
+// 便于在运行日志里确认 Skill 是否真的可用；没有远程 Skill 时不刷日志。
+func (a *App) logRemoteSkills(mgr *mcpManager, cfg Config) {
+	if !cfg.SkillsEnabled {
+		return
+	}
+	remote := mgr.RemoteSkills()
+	if len(remote) == 0 {
+		return
+	}
+	names := make([]string, 0, len(remote))
+	for _, skill := range remote {
+		names = append(names, skill.Server+"/"+skill.Name)
+	}
+	a.log("info", fmt.Sprintf("MCP 远程 Skills：%d 个（%s）", len(remote), strings.Join(names, "、")))
 }
 
 // retryMCPConnection 在监听期间补齐尚未连上的 MCP 服务器。
@@ -336,6 +354,7 @@ func (a *App) retryMCPConnection(ctx context.Context, mgr *mcpManager, cfg Confi
 	a.setIntentTools(mgr.Tools())
 	if rep.Servers >= enabled {
 		a.log("info", fmt.Sprintf("MCP 已连接：%d 个服务器，%d 个工具，助手已接入", rep.Servers, rep.Tools))
+		a.logRemoteSkills(mgr, cfg)
 		return
 	}
 	// 持续重连时不重复刷屏，只在最初几次提示进度。
@@ -400,6 +419,15 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 		d.pending = nil
 		switch confirmationResponse(text) {
 		case 1:
+			if cfg.ConfirmSamePerson && pending.speakerID != "" {
+				if confirmID := turnFromContext(ctx).Speaker.ID; confirmID != pending.speakerID {
+					msg := "这项操作需要由发起者本人确认，但确认的声音与发起者不一致，因此没有执行。请发起者本人说“确认执行”。"
+					a.logFor(ctx, "intent", msg)
+					a.finishIntentFor(ctx, "", "", msg, nil)
+					a.requestSpokenReply(ctx, msg)
+					return
+				}
+			}
 			d.addQuestion(text)
 			if pending.fromRule {
 				a.setIntentSource("rule", "")
@@ -488,7 +516,7 @@ func (a *App) runIntentDialogue(ctx context.Context, client *llmClient, mgr *mcp
 	if client != nil && cfg.IntentUsesLLM() && cfg.MCPAutoRun {
 		d.addQuestion(text)
 	}
-	if binding, ok := mgr.Lookup(tool); ok && cfg.MCPAutoRun && !binding.info.ReadOnly {
+	if binding, ok := mgr.Lookup(tool); ok && cfg.MCPAutoRun && cfg.ConfirmSamePerson && !binding.info.ReadOnly {
 		if d.confirmationWaived {
 			d.confirmationWaived = false
 			a.logFor(ctx, "intent", "用户明确要求无需二次确认，继续执行本次操作")
@@ -720,6 +748,7 @@ func (a *App) TestMCP(ctx context.Context) (string, error) {
 	mgr := newMCPManager()
 	rep := mgr.Connect(ctx, cfg)
 	tools := mgr.Tools()
+	a.logRemoteSkills(mgr, cfg)
 	mgr.Close()
 
 	a.setIntentTools(tools)

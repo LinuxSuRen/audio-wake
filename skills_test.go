@@ -219,13 +219,20 @@ func TestNativeDialogueLoadsSkillOnDemand(t *testing.T) {
 		}
 	}
 	foundLog := false
+	summaryLog := false
 	for _, entry := range app.state().Logs {
 		if strings.Contains(entry.Text, "加载 Skill「weather」") {
 			foundLog = true
 		}
+		if strings.Contains(entry.Text, "本轮 Skill：已加载 weather") {
+			summaryLog = true
+		}
 	}
 	if !foundLog {
 		t.Fatalf("missing skill load log: %+v", app.state().Logs)
+	}
+	if !summaryLog {
+		t.Fatalf("missing per-turn skill summary log: %+v", app.state().Logs)
 	}
 	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), newMCPManager(), cfg, "再查一次", dialogue)
 	if modelCalls != 3 {
@@ -275,6 +282,50 @@ func TestSkillsDisabledDoesNotAdvertiseTool(t *testing.T) {
 	}
 }
 
+func TestSkillTurnLogsNoLoadSummary(t *testing.T) {
+	cases := []struct {
+		name      string
+		withSkill bool
+		wantLog   string
+	}{
+		{"available_but_not_loaded", true, "本轮 Skill：未加载（可用 本地 1 个 / 远程 0 个）"},
+		{"no_available_skill", false, "本轮 Skill：未加载（没有可用 Skill）"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tc.withSkill {
+				writeSkillFile(t, root, "weather", "---\nname: weather\ndescription: 查询天气的流程\n---\n正文\n")
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>你好。</speak>"}}]}`)
+			}))
+			defer server.Close()
+
+			cfg := defaultConfig()
+			cfg.IntentMode = intentModeLLM
+			cfg.LLMURL = server.URL
+			cfg.SkillsEnabled = true
+			cfg.SkillsDir = root
+			cfg.SkillsMaxActive = 1
+			app := newApp(cfg, filepath.Join(root, "settings.json"))
+			app.running = true
+			app.voicePrompts = make(chan spokenMessage, 1)
+			app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), newMCPManager(), cfg, "你好", &nativeDialogue{})
+
+			found := false
+			for _, entry := range app.state().Logs {
+				if strings.Contains(entry.Text, tc.wantLog) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("missing per-turn skill log %q: %+v", tc.wantLog, app.state().Logs)
+			}
+		})
+	}
+}
+
 func runSkillSwitchScenario(t *testing.T, ctx context.Context) (*nativeDialogue, *atomic.Int32, *App) {
 	t.Helper()
 	root := t.TempDir()
@@ -312,6 +363,8 @@ func runSkillSwitchScenario(t *testing.T, ctx context.Context) (*nativeDialogue,
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeLLM
 	cfg.LLMURL = model.URL
+	// 验证确认与声纹归属不能被 Skill 绕过，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.SkillsEnabled = true
 	cfg.SkillsDir = root
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
