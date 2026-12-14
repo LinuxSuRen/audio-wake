@@ -119,10 +119,12 @@ func (c *llmClient) nativeChat(ctx context.Context, messages []nativeMessage, to
 		return nativeMessage{}, fmt.Errorf("上下文预算没有剩余输出空间")
 	}
 	request := buildRequest(compacted, outputTokens)
+	c.applyProviderDefaults(request)
 	out, err := c.doNativeChat(ctx, request)
 	if isUnsupportedLLMRequest(err) {
 		delete(request, "chat_template_kwargs")
 		delete(request, "parallel_tool_calls")
+		delete(request, "thinking")
 		out, err = c.doNativeChat(ctx, request)
 	}
 	if err == nil && len(out.ToolCalls) == 1 {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -55,6 +56,38 @@ func newLLMClient(cfg Config) *llmClient {
 		timeout:       timeout,
 		contextTokens: contextTokens,
 		http:          &http.Client{Timeout: timeout},
+	}
+}
+
+// usesVolcengineArk 判断服务地址是否指向火山引擎方舟。方舟的模型普遍支持深度思考，
+// 部分模型默认开启；语音请求的 max_tokens 很小，思考内容会挤占正文导致空响应。
+func (c *llmClient) usesVolcengineArk() bool {
+	u, err := url.Parse(c.baseURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "volces.com" || strings.HasSuffix(host, ".volces.com")
+}
+
+// applyProviderDefaults 按服务商调整请求格式。方舟不认识 llama.cpp 专属参数，
+// 接受 OpenAI 风格的 json_schema，并且需要显式关闭深度思考。
+func (c *llmClient) applyProviderDefaults(req map[string]any) {
+	if !c.usesVolcengineArk() {
+		return
+	}
+	delete(req, "chat_template_kwargs")
+	req["thinking"] = map[string]any{"type": "disabled"}
+	if rf, ok := req["response_format"].(map[string]any); ok {
+		if schema, ok := rf["schema"]; ok {
+			req["response_format"] = map[string]any{
+				"type": "json_schema",
+				"json_schema": map[string]any{
+					"name":   "intent",
+					"schema": schema,
+				},
+			}
+		}
 	}
 }
 
@@ -183,6 +216,7 @@ func (c *llmClient) Ping(ctx context.Context) (time.Duration, error) {
 }
 
 func (c *llmClient) chat(ctx context.Context, req map[string]any) (string, error) {
+	c.applyProviderDefaults(req)
 	content, err := c.doChat(ctx, req)
 	if !isUnsupportedLLMRequest(err) {
 		return content, err
@@ -211,6 +245,15 @@ func (c *llmClient) chat(ctx context.Context, req map[string]any) (string, error
 			if !isUnsupportedLLMRequest(err) {
 				return content, err
 			}
+		}
+	}
+
+	// 个别兼容服务不接受 thinking 参数，去掉后重试。
+	if _, ok := req["thinking"]; ok {
+		delete(req, "thinking")
+		content, err = c.doChat(ctx, req)
+		if !isUnsupportedLLMRequest(err) {
+			return content, err
 		}
 	}
 

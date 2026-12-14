@@ -18,7 +18,7 @@
 - 设置持久化到 `settings.json`
 
 音频采集/播放使用 PortAudio。模型的许可信息请参阅各自目录中的许可文件。语义理解可以只用关键词规则，
-也可以接任意 OpenAI 兼容的本地或在线服务（llama.cpp、Ollama、OpenAI、DeepSeek 等）。
+也可以接任意 OpenAI 兼容的本地或在线服务（llama.cpp、Ollama、OpenAI、DeepSeek、火山引擎方舟等）。
 
 ## 下载运行（Linux）
 
@@ -437,11 +437,15 @@ JSON 或参数字段；完整调用详情保留在设置的「运行日志」中
 支持提供原生工具调用的 OpenAI 兼容接口：
 
 - 本地：llama.cpp 的 `llama-server`、Ollama、LM Studio 等。
-- 在线：OpenAI、DeepSeek、通义、Kimi 等兼容 `/v1/chat/completions` 的服务。
+- 在线：OpenAI、DeepSeek、通义、Kimi、火山引擎（方舟）等兼容 OpenAI Chat Completions 的服务。
 
 在线服务通常需要 API Key，填在界面的「API Key」里，会以
 `Authorization: Bearer <key>` 发送；本地服务留空即可。使用在线服务时，识别出的
 文字会发送到对应服务商；介意隐私请用本地模型或只用规则模式。
+
+火山引擎方舟的模型可能默认开启深度思考。程序会在请求方舟时自动关闭思考，并改用其支持的
+`json_schema` 输出，避免思考内容挤占正文。模型名称可在「获取模型列表」中选择，也可手动填写
+方舟控制台的模型 ID 或推理接入点 ID。
 
 #### Skills（按需加载）
 
