@@ -320,7 +320,25 @@ func (a *App) connectMCP(ctx context.Context, mgr *mcpManager, cfg Config) mcpRe
 	} else {
 		a.log("info", fmt.Sprintf("语义理解已就绪：%d 个 MCP 工具", len(tools)))
 	}
+	a.logRemoteSkills(mgr, cfg)
 	return rep
+}
+
+// logRemoteSkills 记录 MCP 服务器按需提供的远程 Skill，
+// 便于在运行日志里确认 Skill 是否真的可用；没有远程 Skill 时不刷日志。
+func (a *App) logRemoteSkills(mgr *mcpManager, cfg Config) {
+	if !cfg.SkillsEnabled {
+		return
+	}
+	remote := mgr.RemoteSkills()
+	if len(remote) == 0 {
+		return
+	}
+	names := make([]string, 0, len(remote))
+	for _, skill := range remote {
+		names = append(names, skill.Server+"/"+skill.Name)
+	}
+	a.log("info", fmt.Sprintf("MCP 远程 Skills：%d 个（%s）", len(remote), strings.Join(names, "、")))
 }
 
 // retryMCPConnection 在监听期间补齐尚未连上的 MCP 服务器。
@@ -336,6 +354,7 @@ func (a *App) retryMCPConnection(ctx context.Context, mgr *mcpManager, cfg Confi
 	a.setIntentTools(mgr.Tools())
 	if rep.Servers >= enabled {
 		a.log("info", fmt.Sprintf("MCP 已连接：%d 个服务器，%d 个工具，助手已接入", rep.Servers, rep.Tools))
+		a.logRemoteSkills(mgr, cfg)
 		return
 	}
 	// 持续重连时不重复刷屏，只在最初几次提示进度。
@@ -729,6 +748,7 @@ func (a *App) TestMCP(ctx context.Context) (string, error) {
 	mgr := newMCPManager()
 	rep := mgr.Connect(ctx, cfg)
 	tools := mgr.Tools()
+	a.logRemoteSkills(mgr, cfg)
 	mgr.Close()
 
 	a.setIntentTools(tools)

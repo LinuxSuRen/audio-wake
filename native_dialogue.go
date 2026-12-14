@@ -168,6 +168,8 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 		skillsPrompt = skills.prompt(remoteSkills, skillMaxActive(cfg))
 		skillTool, hasSkillTool = skills.toolInfo(remoteSkills)
 	}
+	loadedSkillNames := make([]string, 0, skillMaxActive(cfg))
+	skillLoadAttempted := false
 	systemPrompt := func(afterTool bool) string {
 		prompt := nativePrompt(memory, cfg.MemoryEnabled, afterTool) + speakerPrompt(ctx) + skillsPrompt
 		if instructions := mgr.ServerInstructions(); instructions != "" {
@@ -319,6 +321,23 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 		}
 	}
 
+	if skillsEnabled {
+		localAvailable, remoteAvailable := len(skills.Skills), len(remoteSkills)
+		// 每轮明确记录 Skill 是否被模型加载，避免“没看到日志”与“没有加载”混淆。
+		defer func() {
+			switch {
+			case len(loadedSkillNames) > 0:
+				a.log("info", "本轮 Skill：已加载 "+strings.Join(loadedSkillNames, "、"))
+			case skillLoadAttempted:
+				a.log("info", fmt.Sprintf("本轮 Skill：加载失败（可用 本地 %d 个 / 远程 %d 个）", localAvailable, remoteAvailable))
+			case localAvailable+remoteAvailable == 0:
+				a.log("info", "本轮 Skill：未加载（没有可用 Skill）")
+			default:
+				a.log("info", fmt.Sprintf("本轮 Skill：未加载（可用 本地 %d 个 / 远程 %d 个）", localAvailable, remoteAvailable))
+			}
+		}()
+	}
+
 	clarify := false
 	loadedSkills := make(map[string]bool, skillMaxActive(cfg))
 	for step := 0; step < dialogueStepLimit(cfg); step++ {
@@ -393,10 +412,12 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 			continue
 		}
 		if hasSkillTool && call.toolName() == loadSkillToolName {
+			skillLoadAttempted = true
 			result, loaded, remote := loadSkillForTurn(skills, remoteSkills, call, skillMaxActive(cfg), loadedSkills)
 			messages = append(messages, response, nativeMessage{Role: "tool", ToolCallID: call.ID, Content: result})
 			if loaded != nil {
 				messages = append(messages, nativeMessage{Role: "system", Content: skillInstruction(*loaded)})
+				loadedSkillNames = append(loadedSkillNames, loaded.Name)
 				a.logFor(ctx, "intent", fmt.Sprintf("加载 Skill「%s」：正文 %d 字节（约 %d tokens，按字节保守估算），本轮已加载 %d/%d，额外 1 次模型调用", loaded.Name, loaded.Bytes, (loaded.Bytes+1)/2, len(loadedSkills), skillMaxActive(cfg)))
 			} else if remote != nil {
 				// 远程正文实时读取：不写盘、不缓存，服务器不可达时本轮直接失败。
@@ -406,6 +427,7 @@ func (a *App) runNativeIntentDialogue(ctx context.Context, client *llmClient, mg
 					a.logFor(ctx, "error", fmt.Sprintf("读取远程 Skill「%s」失败: %v", remote.LoadName, err))
 				} else {
 					messages = append(messages, nativeMessage{Role: "system", Content: remoteSkillInstruction(info, body)})
+					loadedSkillNames = append(loadedSkillNames, fmt.Sprintf("%s（远程 %s）", info.Name, info.Server))
 					a.logFor(ctx, "intent", fmt.Sprintf("加载远程 Skill「%s」（服务器 %s）：正文 %d 字节（约 %d tokens，按字节保守估算），本轮已加载 %d/%d，额外 1 次模型调用", info.Name, info.Server, len(body), (len(body)+1)/2, len(loadedSkills), skillMaxActive(cfg)))
 				}
 			}
