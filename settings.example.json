@@ -43,6 +43,7 @@
   "llmMaxSteps": 60,
   "llmContextTokens": 8192,
   "speakerEnabled": true,
+  "confirmSamePerson": false,
   "speakerModel": "",
   "speakerMatchThreshold": 0.7,
   "speakerNewThreshold": 0.4,

@@ -42,6 +42,84 @@ func TestNativeDialoguePersistsMemoryBeforeSpeaking(t *testing.T) {
 	}
 }
 
+func TestNativeDialogueSelfCorrectsUninspectedTool(t *testing.T) {
+	var calls atomic.Int32
+	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "set_switch", InputSchema: map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+			"on":   map[string]any{"type": "boolean"},
+		},
+		"required": []string{"name", "on"},
+	}}, func(context.Context, *mcp.CallToolRequest, map[string]any) (*mcp.CallToolResult, any, error) {
+		calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "已打开"}}}, nil, nil
+	})
+	mcpHTTP := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer mcpHTTP.Close()
+
+	modelCalls := 0
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		modelCalls++
+		switch modelCalls {
+		case 1:
+			// 跳过搜索/检查，直接调用未检查的工具。
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"bad-1","type":"function","function":{"name":"panel__set_switch","arguments":"{\"name\":\"灯\",\"on\":true}"}}]}}]}`)
+			return
+		case 2:
+			// 纠正后先搜索。
+			var request struct {
+				Messages []nativeMessage `json:"messages"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+			}
+			found := false
+			for _, message := range request.Messages {
+				if message.Role == "user" && strings.Contains(message.Content, "尚未检查") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("missing self-correction prompt: %+v", request.Messages)
+			}
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"search-1","type":"function","function":{"name":"search_tools","arguments":"{\"query\":\"switch\"}"}}]}}]}`)
+			return
+		case 3:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"inspect-1","type":"function","function":{"name":"inspect_tool","arguments":"{\"name\":\"panel__set_switch\"}"}}]}}]}`)
+			return
+		case 4:
+			fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"call-1","type":"function","function":{"name":"panel__set_switch","arguments":"{\"name\":\"灯\",\"on\":true}"}}]}}]}`)
+			return
+		default:
+			fmt.Fprint(w, `{"choices":[{"message":{"content":"<speak>灯已打开。</speak>"}}]}`)
+		}
+	}))
+	defer model.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeLLM
+	cfg.LLMURL = model.URL
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
+	mgr := newMCPManager()
+	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
+		t.Fatalf("connect: %+v", report)
+	}
+	defer mgr.Close()
+	app := newApp(cfg, "")
+	app.running = true
+	app.voicePrompts = make(chan spokenMessage, 1)
+	app.runNativeIntentDialogue(context.Background(), newLLMClient(cfg), mgr, cfg, "打开灯", &nativeDialogue{})
+
+	if calls.Load() != 1 {
+		t.Fatalf("switch called %d times, want 1 after self-correction", calls.Load())
+	}
+	if app.state().Intent.LastResult != "灯已打开。" {
+		t.Fatalf("last result = %+v, want 灯已打开。", app.state().Intent)
+	}
+}
+
 func TestNativeDialogueConfirmsNonReadOnlyTool(t *testing.T) {
 	var calls atomic.Int32
 	server := mcp.NewServer(&mcp.Implementation{Name: "panel", Version: "1"}, nil)
@@ -88,6 +166,8 @@ func TestNativeDialogueConfirmsNonReadOnlyTool(t *testing.T) {
 	cfg := defaultConfig()
 	cfg.IntentMode = intentModeLLM
 	cfg.LLMURL = model.URL
+	// 验证确认流程本身，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
@@ -140,6 +220,8 @@ func TestNativeDialogueExplicitConfirmationWaiverAppliesOnlyToCurrentAction(t *t
 
 	cfg := defaultConfig()
 	cfg.IntentMode, cfg.LLMURL = intentModeLLM, model.URL
+	// 验证确认流程本身，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpHTTP.URL}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
@@ -514,6 +596,8 @@ func TestMemoryToolConfirmationDoesNotSpeakTechnicalDetails(t *testing.T) {
 			cfg := defaultConfig()
 			cfg.IntentMode = intentModeLLM
 			cfg.LLMURL = model.URL
+			// 验证确认流程本身，需显式开启“同一人确认”。
+			cfg.ConfirmSamePerson = true
 			cfg.MCPServers = []MCPServerConfig{{Name: "memory", URL: mcpHTTP.URL}}
 			if mode == "native-rule" {
 				cfg.IntentMode = intentModeHybrid

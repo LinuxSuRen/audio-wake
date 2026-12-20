@@ -181,6 +181,8 @@ func TestVoiceMCPReloadWaitsForPendingToolConfirmation(t *testing.T) {
 	cfg.SpeakerEnabled = false
 	cfg.IntentMode = intentModeLLM
 	cfg.LLMURL = model.URL
+	// 验证待确认操作阻塞配置刷新，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", Type: "http", URL: mcpHTTP.URL}}
 	app := newApp(cfg, filepath.Join(t.TempDir(), "settings.json"))
 	app.running = true

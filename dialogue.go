@@ -27,6 +27,9 @@ type pendingToolCall struct {
 	args      map[string]any
 	expiresAt time.Time
 	fromRule  bool
+	// speakerID is the initiator's speaker identity; when ConfirmSamePerson is
+	// enabled only this speaker may confirm the operation.
+	speakerID string
 }
 
 type dialogue struct {
@@ -265,7 +268,11 @@ func (a *App) requestToolConfirmation(ctx context.Context, cfg Config, d *dialog
 		a.finishIntentFor(ctx, "", "", "", fmt.Errorf("编码工具参数失败: %w", err))
 		return
 	}
-	d.pending = &pendingToolCall{tool: tool.Name, args: args, fromRule: fromRule, expiresAt: time.Now().Add(dialogueIdleTimeout)}
+	d.pending = &pendingToolCall{
+		tool: tool.Name, args: args, fromRule: fromRule,
+		expiresAt: time.Now().Add(dialogueIdleTimeout),
+		speakerID: turnFromContext(ctx).Speaker.ID,
+	}
 	msg := spokenToolConfirmation
 	d.add("assistant", msg)
 	a.logFor(ctx, "intent", fmt.Sprintf("准备调用 %s，参数 %s。请说“确认执行”或“取消”。", tool.Name, raw))
@@ -386,7 +393,7 @@ func (a *App) continueDialogue(ctx context.Context, client *llmClient, mgr *mcpM
 				afterTool = true
 				continue
 			}
-			if !binding.info.ReadOnly {
+			if !binding.info.ReadOnly && cfg.ConfirmSamePerson {
 				if d.confirmationWaived {
 					d.confirmationWaived = false
 					a.logFor(ctx, "intent", "用户明确要求无需二次确认，继续执行本次操作")

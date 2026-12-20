@@ -92,6 +92,30 @@ func TestRemoteSkillsDiscoveredInMemoryAndReadOnDemand(t *testing.T) {
 	}
 }
 
+func TestConnectMCPLogsRemoteSkills(t *testing.T) {
+	httpServer := newSkillsMCPServer(t, testSkillBody, true)
+	defer httpServer.Close()
+
+	cfg := defaultConfig()
+	cfg.IntentMode = intentModeLLM
+	cfg.SkillsEnabled = true
+	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: httpServer.URL}}
+	mgr := newMCPManager()
+	defer mgr.Close()
+	app := newApp(cfg, "")
+	app.connectMCP(context.Background(), mgr, cfg)
+
+	found := false
+	for _, entry := range app.state().Logs {
+		if strings.Contains(entry.Text, "MCP 远程 Skills：1 个（panel/pi-panel）") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing remote skill discovery log: %+v", app.state().Logs)
+	}
+}
+
 func TestRemoteSkillsNotExposedWithoutExtension(t *testing.T) {
 	httpServer := newSkillsMCPServer(t, testSkillBody, false)
 	defer httpServer.Close()

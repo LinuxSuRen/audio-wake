@@ -237,6 +237,8 @@ func TestSpeakerCannotConfirmAnotherSpeakersTool(t *testing.T) {
 	defer llmServer.Close()
 	cfg := defaultConfig()
 	cfg.IntentMode, cfg.LLMURL = intentModeLLM, llmServer.URL
+	// 验证待确认操作按发起者隔离，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpServer.URL}}
 	app := newApp(cfg, filepath.Join(t.TempDir(), "settings.json"))
 	app.running = true
@@ -308,6 +310,8 @@ func TestUnknownSpeakerCannotStartUnownedToolConfirmation(t *testing.T) {
 
 	cfg := defaultConfig()
 	cfg.IntentMode, cfg.LLMURL = intentModeLLM, model.URL
+	// 验证身份不确定的说话人不能发起待确认操作，需显式开启“同一人确认”。
+	cfg.ConfirmSamePerson = true
 	cfg.MCPServers = []MCPServerConfig{{Name: "panel", URL: mcpServer.URL}}
 	mgr := newMCPManager()
 	if report := mgr.Connect(context.Background(), cfg); report.Servers != 1 {
