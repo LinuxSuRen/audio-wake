@@ -139,5 +139,13 @@ jobs:
         run: |
           cd dist
           sha256sum ./*.tar.gz > SHA256SUMS
-          gh release create "$TAG" ./*.tar.gz SHA256SUMS \
-            --verify-tag --generate-notes --title "$TAG"
+          # The release is often created by hand before the tag is pushed, in
+          # which case "gh release create" fails with "already exists" and the
+          # bundles never get uploaded. Upload to the existing release instead.
+          if gh api "repos/$GH_REPO/releases/tags/$TAG" --silent >/dev/null 2>&1; then
+            echo "release $TAG already exists, uploading assets"
+            gh release upload "$TAG" ./*.tar.gz SHA256SUMS --clobber
+          else
+            gh release create "$TAG" ./*.tar.gz SHA256SUMS \
+              --verify-tag --generate-notes --title "$TAG"
+          fi
